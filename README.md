@@ -1,6 +1,6 @@
 # gyuttopdf
 
-gyuttopdf is a command-line tool that reduces the size of PDF files. It is a single Rust binary and needs no additional runtime.
+gyuttopdf is a command-line tool that reduces the size of PDF files (version 0.6.0). It is a single Rust binary and needs no additional runtime.
 
 [日本語](README.ja.md)
 
@@ -97,7 +97,7 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--via-gs`: redistill with an installed Ghostscript (structure and annotations are lost)
 - `--analyze`: report the stream breakdown, effective image DPI, constraints, and a recommendation without compressing
 - `--best` / `--best=all`: narrow the candidates by analysis (or try all five with `--best=all`), run them in parallel, and keep the smallest result (color conversion options carry over)
-- `--chain C`: run stages in sequence, such as `gs,strong` or `strong,gs` (stages are `standard|strong|redistill|gs`)
+- `--chain C`: run stages in sequence, such as `gs,strong` or `strong,gs` (two to four stages chosen from `standard|strong|redistill|gs`)
 - `--gs-path PATH`: Ghostscript executable (default: the `GYUTTOPDF_GS` environment variable, then `gs` on PATH, then `gswin64c` and `gswin32c` on Windows)
 - `--strict`: stop with an error when a conversion would lose information
 - `--allow-larger`: write the output even when it is larger than the input
@@ -111,13 +111,13 @@ Conversions that lose information produce warnings. These include removing the s
 
 Font subsetting accounts for most of the reduction. For embedded TrueType fonts in Type0 / CIDFontType2 with Identity-H or Identity-V encoding, the CIDs used by drawing commands are collected from pages, Form XObjects, annotation appearances, and Type3 CharProcs, and `subsetter` (from Typst, MIT OR Apache-2.0) removes the unused glyphs. The CIDs in the page content are not changed, and `/CIDToGIDMap` is rebuilt to match the subset.
 
-Simple fonts require additional handling because PDF files produced by Office applications may share one FontFile2 between a CID font and a simple font. The simple font is therefore converted to Type0 first; without this conversion, the shared font file cannot be subset. When several subsets of the same font exist, they are merged into one font containing the union of their glyphs. Microsoft Print to PDF writes DescendantFonts and FontDescriptor as direct dictionaries rather than indirect objects, and subsetting was not applied at all until these dictionaries were promoted to indirect objects. The size increase caused by this problem was larger than the reduction provided by most individual features.
+Simple fonts require additional handling because PDF files produced by Office applications may share one FontFile2 between a CID font and a simple font. The simple font is therefore converted to Type0 first; without this conversion, the shared font file cannot be subset. When several subsets of the same font exist, they are merged into one font containing the union of their glyphs. Microsoft Print to PDF writes DescendantFonts and FontDescriptor as direct dictionaries rather than indirect objects, and subsetting was not applied at all until these dictionaries were promoted to indirect objects. In one measured case, a two-page file of 748,532 bytes produced by Microsoft Print to PDF was 672,261 bytes with the strong preset before this promotion was implemented. Afterward, all four fonts were subset and the strong output was 98,032 bytes.
 
 For raw CFF fonts (CIDFontType0), only the glyphs in use are retained, and the charset and FDSelect are rebuilt. Embedded Type1 fonts are converted to CFF (Type1C) with only the glyphs in use. Decryption of eexec and CharStrings, conversion to Type2 CharStrings, and construction of the CFF data are all implemented in this tool. For AcroForm fonts, only the ASCII range and the values already present in the fields are retained, so Japanese text entered into a form afterward may lack the necessary glyphs.
 
 Form XObjects used exactly once are expanded into the calling content stream, with resource names remapped. For transparency groups, the alpha value set by the caller must be multiplied into the ExtGState entries inside the group. Isolated and knockout groups, layers, patterns, soft masks, annotation appearances, and Form XObjects used more than once are not expanded. Specifying `--aggressive` expands transparency groups as well, but the compositing of overlapping translucent elements may change.
 
-For images, DCTDecode streams are extracted before re-encoding. This removes the `[FlateDecode DCTDecode]` double wrapping found in PDF files produced by PowerPoint. The display size is obtained from the CTM and combined with the target DPI to decide whether to downscale. Raw pixels stored with Flate are converted to JPEG only when the number of colors indicates a photograph. Diagrams with few colors remain in Flate form and are re-encoded only when downscaling is possible. ICCBased, Indexed, CMYK, CalGray, and CalRGB images are supported; ICC profiles are removed and colors are converted to sRGB-based device color spaces. Images with component depths of 1, 2, 4, and 16 bits are expanded before processing. An image with an SMask is downscaled only when the mask can be downscaled by the same factor.
+For images, DCTDecode streams are extracted before re-encoding. This removes the `[FlateDecode DCTDecode]` double wrapping found in PDF files produced by PowerPoint. The display size is obtained from the CTM and combined with the target DPI to decide whether to downscale. Downscaling is applied only when the factor derived from the display size and target DPI is below 0.85. Raw pixels stored with Flate are treated as a photograph and converted to JPEG when a sample contains more distinct colors than one quarter of the sampled pixels, capped at 20,000 colors. Diagrams with few colors remain in Flate form and are re-encoded only when downscaling is possible. ICCBased, Indexed, CMYK, CalGray, and CalRGB images are supported; ICC profiles are removed and colors are converted to sRGB-based device color spaces. Images with component depths of 1, 2, 4, and 16 bits are expanded before processing. An image with an SMask is downscaled only when the mask can be downscaled by the same factor.
 
 Content streams are also shortened. In DeviceRGB, `sc` and `SC` operations in which R, G, and B are equal are replaced with `g` and `G`. Because `g` changes the color space, the original color space specification is output again when a non-gray color appears. Rectangles drawn with `m l l l h` are replaced with `re`, and real numbers are rounded to four decimal places. Each rewritten stream is read back and compared with the original operator sequence, and streams that do not match are left unchanged.
 
@@ -125,7 +125,7 @@ Other processing includes removing `/Metadata` and `/PieceInfo` from all diction
 
 Streams are recompressed with Flate at the highest compression level, or with Brotli quality 9 when `--brotli` is specified. Objects with identical contents are merged, `/W` arrays and ToUnicode CMaps are rewritten in shorter forms, and unused objects are removed before output with object streams and an xref stream. The xref stream, which lopdf writes without compression, is compressed after output.
 
-The following two operations are performed only when explicitly specified. `--strip-structure` removes the structure tree, and information used for read-aloud is lost. `--strip-hinting` removes TrueType hinting. This produces a large reduction for Windows Japanese fonts, but small text may appear thinner.
+The following two operations are performed only when explicitly specified. `--strip-structure` removes the structure tree, and information used for read-aloud is lost. `--strip-hinting` removes TrueType hinting. A preliminary survey estimated that removing hinting would reduce total font file size from about 152,830 to 81,792 bytes for business document A and from about 75,288 to 47,188 bytes for the lecture slides. The implementation keeps the name table, so the actual reduction is slightly smaller. Small text may appear thinner, and rendering in Acrobat on Windows has not been verified.
 
 ## Limits
 
@@ -137,7 +137,7 @@ For PDF/A, PDF/X, and PDF/UA, only shaping of the file format and display of not
 
 BrotliDecode is an extension to PDF 2.0. Files using it cannot be opened with the default settings of Acrobat, PDF.js, or PDFium. They can be read by SumatraPDF, viewers based on MuPDF, and Ghostscript.
 
-zopfli is not used, because the reduction obtained is small relative to the processing time.
+zopfli is not used. Its effect was not measured on the files above, and it was left out on processing-time grounds.
 
 Dictionaries and fonts are not rebuilt from scratch. When document reconstruction is required, use `--via-gs`. Ghostscript itself is not bundled, and none of its code is used. The executable installed in the user's environment is run as an external program. Installation through Scoop creates a `gs` shim, while the official installer provides `gswin64c`. The executable lookup supports both forms.
 

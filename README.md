@@ -6,11 +6,11 @@ gyuttopdf is a command-line tool that reduces the size of PDF files (version 0.6
 
 This tool was written to test how far the techniques described in a Zenn article, "[Beating Ghostscript, the 40-year industry standard, with a hand-written Rust implementation](https://zenn.dev/ikora/articles/b50ca6275eddc9)", would go as a command-line program. The application described in the article, Karui, is not open source, so only the techniques were used as a reference and the code was written independently. All dependencies are permissively licensed.
 
-Ghostscript interprets each page and rebuilds the document. gyuttopdf keeps the original objects and reduces them in place, so the structure tree, annotations, and forms are preserved. Elements that cannot be converted equivalently are left unchanged, and a note explains the reason. This makes the tool suitable when the structure tree and annotations need to be preserved while reducing the file size. When redistillation is required, `--via-gs` passes the file to an installed copy of Ghostscript. The `--chain gs,strong` option applies Ghostscript and gyuttopdf in sequence.
+Ghostscript interprets each page and rebuilds the document. gyuttopdf keeps the original objects and reduces them in place, so the structure tree, annotations, and forms are preserved. Elements that cannot be converted equivalently are left unchanged, and a note explains the reason. Use gyuttopdf when you need to reduce the file size while preserving the structure tree and annotations. When redistillation is required, `--via-gs` passes the file to an installed copy of Ghostscript. The `--chain gs,strong` option applies Ghostscript and gyuttopdf in sequence.
 
 ## Measurements
 
-How much smaller a file becomes depends considerably on how it was produced. The following measurements were taken on 2026-12-27 using five local PDF files, the arXiv Attention paper, and a synthetic sample. All sizes are in bytes.
+How much smaller a file becomes depends considerably on how it was produced. The following measurements were taken on 2026-12-27 using five local PDF files, the arXiv Attention paper, and a synthetic sample. Ghostscript 10.08.1 was used for the `/ebook` comparison. All sizes are in bytes. Processing time was not measured.
 
 | PDF | Original | standard | strong | redistill | gs /ebook |
 |---|---:|---:|---:|---:|---:|
@@ -41,7 +41,7 @@ Results for the remaining presets are as follows.
 
 With the print preset, two outputs were larger than the input, so the input files were written without modification. Conversion to CMYK and retention of 300 dpi resolution can increase the file size.
 
-All outputs passed `qpdf --check`, and the extracted text matched the original files apart from whitespace. Rendered output also matched apart from differences caused by image re-encoding.
+All outputs passed `qpdf --check`. Text extracted with `pdftotext` matched the original files apart from whitespace. Rendered output also matched apart from differences caused by image re-encoding.
 
 ## Usage
 
@@ -60,7 +60,7 @@ gyuttopdf --version
 gyuttopdf --help
 ```
 
-If the converted output would be larger than the input, the input file is written without modification. Specifying `--allow-larger` writes the converted output instead. Encrypted PDF files are not supported. Signed PDF files are not processed by default and the program exits with an error, because processing would invalidate the signature. They are processed only when `--force` is specified.
+If the converted output is larger than the input, gyuttopdf writes the input file without modification. Specifying `--allow-larger` writes the converted output instead. Encrypted PDF files are not supported. gyuttopdf exits with an error and writes no output for an encrypted file. Signed PDF files are not processed by default and the program exits with an error, because processing invalidates the signature. They are processed only when `--force` is specified.
 
 Choose a preset according to the intended use. Individual options take precedence over preset values.
 
@@ -81,7 +81,7 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--keep-metadata`: keep `/Metadata`
 - `--strip-structure` / `--keep-structure`: drop or keep the structure tree
 - `--strip-hinting` / `--keep-hinting`: drop or keep TrueType hinting
-- `--gray` / `--rgb` / `--cmyk`: color conversion for images and drawing colors (shadings and patterns are left alone)
+- `--gray` / `--rgb` / `--cmyk`: color conversion for images and drawing colors (shadings and patterns are not converted)
 - `--strip-annotations`: drop annotations and forms
 - `--strip-javascript`: drop JavaScript and dangerous actions (links stay)
 - `--strip-attachments`: drop embedded files
@@ -96,40 +96,54 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--aggressive`: also flatten transparency groups (compositing of overlapping translucent elements may change)
 - `--via-gs`: redistill with an installed Ghostscript (structure and annotations are lost)
 - `--analyze`: report the stream breakdown, effective image DPI, constraints, and a recommendation without compressing
-- `--best` / `--best=all`: narrow the candidates by analysis (or try all five with `--best=all`), run them in parallel, and keep the smallest result (color conversion options carry over)
+- `--best` / `--best=all`: narrow the candidates by analysis (or try all five candidates, `standard`, `strong`, `--via-gs`, `--chain gs,strong`, and `--chain strong,gs`, with `--best=all`), run them in parallel, and keep the smallest result (color conversion options carry over)
 - `--chain C`: run stages in sequence, such as `gs,strong` or `strong,gs` (two to four stages chosen from `standard|strong|redistill|gs`)
 - `--gs-path PATH`: Ghostscript executable (default: the `GYUTTOPDF_GS` environment variable, then `gs` on PATH, then `gswin64c` and `gswin32c` on Windows)
 - `--strict`: stop with an error when a conversion would lose information
 - `--allow-larger`: write the output even when it is larger than the input
 - `--force`: process signed PDFs anyway (the signature becomes invalid)
 
-Option combinations are validated before processing begins. Simultaneous color conversions, paired flags specified together, `--flatten` combined with `--strip-annotations`, pdfua-1 combined with structure removal, a `--compat` level that conflicts with pdfa-2b, pdfx-4, or pdfua-1, a subset combined with `--brotli`, `--brotli` specified for a viewer that cannot read it, `--aggressive` combined with `--no-inline-forms`, and `--via-gs` combined with `--pdfa`, `--subset`, or annotation and JavaScript options all cause the program to exit with an error before writing any output.
+gyuttopdf validates option combinations before processing. It exits with an error and writes no output for the following combinations:
 
-Conversions that lose information produce warnings. These include removing the structure tree, converting color, removing annotations, JavaScript, or attachments, flattening forms, removing a subset conformance claim, converting BrotliDecode input to Flate, and writing the input without modification when no reduction was achieved. With `--strict`, these conversions are treated as errors and processing stops.
+- Multiple color conversion options
+- Paired flags specified together
+- `--flatten` with `--strip-annotations`
+- `pdfua-1` with structure removal
+- A `--compat` level that conflicts with `pdfa-2b`, `pdfx-4`, or `pdfua-1`
+- A subset option with `--brotli`
+- `--brotli` with a target viewer that cannot read BrotliDecode
+- `--aggressive` with `--no-inline-forms`
+- `--via-gs` with `--pdfa`, `--subset`, or annotation and JavaScript options
+
+Conversions that lose information produce warnings. These conversions include removing the structure tree, converting color, removing annotations, JavaScript, or attachments, flattening forms, removing a subset conformance claim, converting BrotliDecode input to Flate, and writing the input without modification when no reduction was achieved. With `--strict`, these conversions are treated as errors and processing stops.
 
 ## How the size is reduced
 
 Font subsetting accounts for most of the reduction. For embedded TrueType fonts in Type0 / CIDFontType2 with Identity-H or Identity-V encoding, the CIDs used by drawing commands are collected from pages, Form XObjects, annotation appearances, and Type3 CharProcs, and `subsetter` (from Typst, MIT OR Apache-2.0) removes the unused glyphs. The CIDs in the page content are not changed, and `/CIDToGIDMap` is rebuilt to match the subset.
 
-Simple fonts require additional handling because PDF files produced by Office applications may share one FontFile2 between a CID font and a simple font. The simple font is therefore converted to Type0 first; without this conversion, the shared font file cannot be subset. When several subsets of the same font exist, they are merged into one font containing the union of their glyphs. Microsoft Print to PDF writes DescendantFonts and FontDescriptor as direct dictionaries rather than indirect objects, and subsetting was not applied at all until these dictionaries were promoted to indirect objects. In one measured case, a two-page file of 748,532 bytes produced by Microsoft Print to PDF was 672,261 bytes with the strong preset before this promotion was implemented. Afterward, all four fonts were subset and the strong output was 98,032 bytes.
+Simple fonts require additional handling because PDF files produced by Office applications may share one FontFile2 between a CID font and a simple font. gyuttopdf therefore converts the simple font to Type0 first. Without this conversion, the shared font file cannot be subset. When several subsets of the same font exist, they are merged into one font containing the union of their glyphs. Microsoft Print to PDF writes DescendantFonts and FontDescriptor as direct dictionaries rather than indirect objects, and subsetting was not applied at all until these dictionaries were promoted to indirect objects. In one measured case, a two-page file of 748,532 bytes produced by Microsoft Print to PDF was 672,261 bytes with the strong preset before this promotion was implemented. Afterward, all four fonts were subset and the strong output was 98,032 bytes.
 
 For raw CFF fonts (CIDFontType0), only the glyphs in use are retained, and the charset and FDSelect are rebuilt. Embedded Type1 fonts are converted to CFF (Type1C) with only the glyphs in use. Decryption of eexec and CharStrings, conversion to Type2 CharStrings, and construction of the CFF data are all implemented in this tool. For AcroForm fonts, only the ASCII range and the values already present in the fields are retained, so Japanese text entered into a form afterward may lack the necessary glyphs.
 
 Form XObjects used exactly once are expanded into the calling content stream, with resource names remapped. For transparency groups, the alpha value set by the caller must be multiplied into the ExtGState entries inside the group. Isolated and knockout groups, layers, patterns, soft masks, annotation appearances, and Form XObjects used more than once are not expanded. Specifying `--aggressive` expands transparency groups as well, but the compositing of overlapping translucent elements may change.
 
-For images, DCTDecode streams are extracted before re-encoding. This removes the `[FlateDecode DCTDecode]` double wrapping found in PDF files produced by PowerPoint. The display size is obtained from the CTM and combined with the target DPI to decide whether to downscale. Downscaling is applied only when the factor derived from the display size and target DPI is below 0.85. Raw pixels stored with Flate are treated as a photograph and converted to JPEG when a sample contains more distinct colors than one quarter of the sampled pixels, capped at 20,000 colors. Diagrams with few colors remain in Flate form and are re-encoded only when downscaling is possible. ICCBased, Indexed, CMYK, CalGray, and CalRGB images are supported; ICC profiles are removed and colors are converted to sRGB-based device color spaces. Images with component depths of 1, 2, 4, and 16 bits are expanded before processing. An image with an SMask is downscaled only when the mask can be downscaled by the same factor.
+For images, DCTDecode streams are extracted before re-encoding. This extraction removes the `[FlateDecode DCTDecode]` double wrapping found in PDF files produced by PowerPoint. The display size is obtained from the CTM and combined with the target DPI to decide whether to downscale. Downscaling is applied only when the factor derived from the display size and target DPI is below 0.85. Raw pixels stored with Flate are treated as a photograph and converted to JPEG when a sample contains more distinct colors than one quarter of the sampled pixels, capped at 20,000 colors. Diagrams with few colors remain in Flate form and are re-encoded only when downscaling is possible.
+
+ICCBased, Indexed, CMYK, CalGray, and CalRGB images are supported. gyuttopdf removes ICC profiles and converts colors to sRGB-based device color spaces. Images with component depths of 1, 2, 4, and 16 bits are expanded before processing. An image with an SMask is downscaled only when the mask can be downscaled by the same factor.
 
 Content streams are also shortened. In DeviceRGB, `sc` and `SC` operations in which R, G, and B are equal are replaced with `g` and `G`. Because `g` changes the color space, the original color space specification is output again when a non-gray color appears. Rectangles drawn with `m l l l h` are replaced with `re`, and real numbers are rounded to four decimal places. Each rewritten stream is read back and compared with the original operator sequence, and streams that do not match are left unchanged.
 
-Other processing includes removing `/Metadata` and `/PieceInfo` from all dictionaries and `/Thumb` from pages. Specifying `--keep-metadata` preserves `/Metadata`. Removal of annotations, JavaScript, and attachments, and flattening of form and annotation appearances into pages, are also supported. Link actions such as `/GoTo` and `/URI` are preserved. Color conversion between grayscale, RGB, and CMYK uses simple formulas without ICC profiles, and shadings and patterns are not converted. Shaping toward PDF/A adds an output intent and XMP pdfaid entries, removes JavaScript and attachments, and lists fonts that are not embedded. The sRGB ICC profile included in the output intent is generated by this tool. The PDF version and subset conformance claims of the input are detected and reported, conformance claims that the output does not make are removed from the XMP, and BrotliDecode input is converted to Flate. The converted result is written even when this conversion increases the file size.
+Other processing includes removing `/Metadata` and `/PieceInfo` from all dictionaries and `/Thumb` from pages. Specifying `--keep-metadata` preserves `/Metadata`. Removal of annotations, JavaScript, and attachments, and flattening of form and annotation appearances into pages, are also supported. Link actions such as `/GoTo` and `/URI` are preserved.
+
+Color conversion between grayscale, RGB, and CMYK uses simple formulas without ICC profiles, and shadings and patterns are not converted. Shaping toward PDF/A adds an output intent and XMP pdfaid entries, removes JavaScript and attachments, and lists fonts that are not embedded. The sRGB ICC profile included in the output intent is generated by this tool. The PDF version and subset conformance claims of the input are detected and reported, conformance claims that the output does not make are removed from the XMP, and BrotliDecode input is converted to Flate. The converted result is written even when this conversion increases the file size.
 
 Streams are recompressed with Flate at the highest compression level, or with Brotli quality 9 when `--brotli` is specified. Objects with identical contents are merged, `/W` arrays and ToUnicode CMaps are rewritten in shorter forms, and unused objects are removed before output with object streams and an xref stream. The xref stream, which lopdf writes without compression, is compressed after output.
 
-The following two operations are performed only when explicitly specified. `--strip-structure` removes the structure tree, and information used for read-aloud is lost. `--strip-hinting` removes TrueType hinting. A preliminary survey estimated that removing hinting would reduce total font file size from about 152,830 to 81,792 bytes for business document A and from about 75,288 to 47,188 bytes for the lecture slides. The implementation keeps the name table, so the actual reduction is slightly smaller. Small text may appear thinner, and rendering in Acrobat on Windows has not been verified.
+The following two operations are performed only when explicitly specified. `--strip-structure` removes the structure tree, and information used for read-aloud is lost. `--strip-hinting` removes TrueType hinting. A preliminary survey estimated that removing hinting would reduce total font file size from about 152,830 to 81,792 bytes for business document A and from about 75,288 to 47,188 bytes for the lecture slides. The implementation keeps the name table, so the actual reduction is smaller than the preliminary estimate. The font total after implementation has not been measured separately. Small text may appear thinner, and rendering in Acrobat on Windows has not been verified.
 
 ## Limits
 
-There are also limitations to be aware of before use. Encrypted PDF files are not supported. Signed PDF files are processed only when `--force` is specified, and the signature becomes invalid.
+Encrypted PDF files are not supported. gyuttopdf exits with an error and writes no output for an encrypted file. Signed PDF files are processed only when `--force` is specified, and the signature becomes invalid.
 
 JPEG 2000, JBIG2, and CCITT images, CMYK JPEG images, and Lab images are preserved without conversion. They are also preserved when converting to an older PDF version, and a warning is displayed. WebP, AVIF, and JPEG XL are not part of the PDF specification and are not used. Simple fonts using MacExpertEncoding or PDFDocEncoding, and fonts containing codes that cannot be mapped to glyphs, are not converted, and any FontFile2 shared with them is left unchanged. CFF fonts that are not CID-keyed, and those with a predefined charset, are not subset.
 
@@ -145,13 +159,15 @@ Dictionaries and fonts are not rebuilt from scratch. When document reconstructio
 
 Use and redistribution are subject to the MIT license. Its direct dependencies, all under permissive licenses, are as follows.
 
-- `lopdf` 0.48.0 — MIT
-- `subsetter` 0.2.6 — MIT OR Apache-2.0
-- `image` 0.25.10 — MIT OR Apache-2.0
-- `flate2` 1.2.0 — MIT OR Apache-2.0
-- `jpeg-encoder` 0.7.1 — (MIT OR Apache-2.0) AND IJG
-- `brotli` 9.1.6 — BSD-3-Clause AND MIT
+- `lopdf` 0.48.0: MIT
+- `subsetter` 0.2.6: MIT OR Apache-2.0
+- `image` 0.25.10: MIT OR Apache-2.0
+- `flate2` 1.2.0: MIT OR Apache-2.0
+- `jpeg-encoder` 0.7.1: (MIT OR Apache-2.0) AND IJG
+- `brotli` 9.1.6: BSD-3-Clause AND MIT
 
-All 117 transitive dependencies were also checked, and none of them requires the application of GPL or AGPL. `r-efi` allows a choice among MIT, Apache-2.0, and LGPL-2.1-or-later, so MIT can be selected. Ghostscript (AGPLv3) is not bundled, and none of its code is used. The glyph name table was generated from the Adobe Glyph List, which is BSD licensed.
+All 117 transitive dependencies were also checked, and none of them requires the application of GPL or AGPL. `r-efi` allows a choice among MIT, Apache-2.0, and LGPL-2.1-or-later, so MIT can be selected. Ghostscript (AGPLv3) is not bundled, and none of its code is used. The glyph name table was generated from the Adobe Glyph List, which is under the BSD license.
+
+## Development
 
 Source files are divided so that each file is no more than 550 lines after `cargo fmt` is applied. Both `cargo clippy --release --all-targets -- -D warnings` and `cargo test --release` pass.

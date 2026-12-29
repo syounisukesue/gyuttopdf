@@ -4,13 +4,13 @@ PDF のファイルサイズを小さくする CLI です（バージョン 0.6.
 
 [English](README.md)
 
-Zenn の記事「[【PDF 圧縮】約 40 年続く業界標準 Ghostscript を、Rust 自前実装で抜いた話](https://zenn.dev/ikora/articles/b50ca6275eddc9)」で紹介されていた手法を、CLI として実装した場合にどこまで小さくできるか試すために作りました。記事の Karui 本体は OSS ではないため、コードは参照せず、手法だけを参考にしています。依存ライブラリーはいずれも許諾ライセンスです。
+Zenn の記事「[【PDF 圧縮】約 40 年続く業界標準 Ghostscript を、Rust 自前実装で抜いた話](https://zenn.dev/ikora/articles/b50ca6275eddc9)」で紹介されていた手法を、CLI として実装した場合にどこまで小さくできるか試すために作りました。記事の Karui 本体は OSS ではないため、コードは参照せず、手法だけを参考にしています。依存ライブラリーはいずれもパーミッシブライセンスです。
 
 Ghostscript はページを解釈して文書を作り直します。gyuttopdf は元のオブジェクトを保ったまま縮小するため、構造ツリー、注釈、フォームは残ります。等価に変換できない要素は変換せず、理由を注記に出します。構造ツリーや注釈を残したままファイルサイズを小さくしたい場合に使えます。再蒸留が必要な場合は `--via-gs` で、インストール済みの Ghostscript に処理を渡せます。`--chain gs,strong` のように、Ghostscript と gyuttopdf を続けて適用することもできます。
 
 ## 実測
 
-実際にどの程度小さくなるかは、ファイルの作り方によってかなり変わります。2026-12-27 に、手元の PDF 5 件、arXiv の Attention 論文、実証用サンプルで測定しました。表の単位はバイトです。
+実際にどの程度小さくなるかは、ファイルの作り方によって大きく変わります。2026-12-27 に、手元の PDF 5 件、arXiv の Attention 論文、実証用サンプルで測定しました。Ghostscript `/ebook` との比較には Ghostscript 10.08.1 を使いました。表の単位はバイトです。処理時間は測定していません。
 
 | PDF | 元 | standard | strong | redistill | gs /ebook |
 |---|---:|---:|---:|---:|---:|
@@ -41,14 +41,14 @@ CFF のサンプルでは、20 文字のために原ノ味明朝全体を埋め�
 
 print では 2 件の出力が入力より大きくなったため、入力ファイルを変更せずに出力しました。CMYK への変換と 300 dpi の維持により、サイズが増える場合があります。
 
-すべての出力で `qpdf --check` を通っており、空白を除いた抽出テキストが元のファイルと一致しました。レンダリング結果も、画像の再エンコードによる差を除いて一致しています。
+すべての出力が `qpdf --check` を通過しました。`pdftotext` で抽出したテキストは、空白を除いて元のファイルと一致しました。レンダリング結果も、画像の再エンコードによる差を除いて一致しています。
 
 ## 使い方
 
 入力ファイルを指定して実行してください。出力ファイル名を省略した場合は、入力ファイル名に `.gyutto` を付けた名前で出力します。
 
 ```
-gyuttopdf 入力.pdf                 # 入力.gyutto.pdf ができる
+gyuttopdf 入力.pdf                 # 入力.gyutto.pdf を出力します
 gyuttopdf --preset strong 入力.pdf -o 出力.pdf
 gyuttopdf --quality 80 --dpi 150 入力.pdf
 gyuttopdf --gray 入力.pdf
@@ -60,17 +60,17 @@ gyuttopdf --version
 gyuttopdf --help
 ```
 
-変換結果が入力より大きくなる場合は、入力ファイルを変更せずに出力します。`--allow-larger` を指定すると、変換結果を出力します。暗号化された PDF には対応していません。署名付き PDF は処理によって署名が無効になるため、既定では処理せず、エラーで終了します。`--force` を指定した場合に限り処理します。
+変換結果が入力より大きくなる場合は、入力ファイルを変更せずに出力します。`--allow-larger` を指定すると、変換結果を出力します。暗号化された PDF には対応していません。暗号化されたファイルを指定すると、出力ファイルを書き出さず、エラーで終了します。署名付き PDF は処理によって署名が無効になるため、既定では処理せず、エラーで終了します。`--force` を指定した場合に限り処理します。
 
 プリセットは用途に合わせて選んでください。個別オプションを指定した場合は、個別オプションが優先します。
 
 | プリセット | 内容 |
 |---|---|
 | `standard` | 既定。品質 80、150 dpi。構造・ヒンティング・色・注釈は保つ |
-| `strong` | 品質 65、110 dpi。構造ツリーとヒンティングも落とす |
-| `redistill` | strong + 注釈の焼き込み + JavaScript・添付の除去 + 透明度グループも畳む |
+| `strong` | 品質 65、110 dpi。構造ツリーとヒンティングも除去する |
+| `redistill` | strong、注釈の焼き込み、JavaScript と添付ファイルの除去、透明度グループの平坦化 |
 | `print` | 品質 92、300 dpi。CMYK 化、サンプリング 444 |
-| `web` | 品質 75、120 dpi。線形化し、JavaScript と添付を落とす |
+| `web` | 品質 75、120 dpi。線形化し、JavaScript と添付ファイルを除去する |
 | `archive` | 品質 90、300 dpi。PDF/A-2b 寄りに整形し、メタデータを保つ |
 
 ### オプション
@@ -79,12 +79,12 @@ gyuttopdf --help
 - `--sampling 444|422|420`: JPEG の色差サンプリング（既定 420、print と archive は 444）
 - `--no-fonts` / `--no-images` / `--no-content`: 各処理を止める
 - `--keep-metadata`: `/Metadata` を残す
-- `--strip-structure` / `--keep-structure`: 構造ツリーを落とす／保つ
-- `--strip-hinting` / `--keep-hinting`: TrueType のヒンティングを落とす／保つ
+- `--strip-structure` / `--keep-structure`: 構造ツリーを除去する／保つ
+- `--strip-hinting` / `--keep-hinting`: TrueType のヒンティングを除去する／保つ
 - `--gray` / `--rgb` / `--cmyk`: 色変換（画像と描画色。シェーディングとパターンは対象外）
-- `--strip-annotations`: 注釈とフォームを落とす
-- `--strip-javascript`: JavaScript と危険なアクションを落とす（リンクは残る）
-- `--strip-attachments`: 添付ファイルを落とす
+- `--strip-annotations`: 注釈とフォームを除去する
+- `--strip-javascript`: JavaScript と危険なアクションを除去する（リンクは残る）
+- `--strip-attachments`: 添付ファイルを除去する
 - `--flatten`: フォームと注釈の外観をページへ焼き込む
 - `--linearize` / `--no-linearize`: 線形化する／しない
 - `--pdfa`: PDF/A-2b 寄りに整形する（適合の保証はない）
@@ -93,17 +93,27 @@ gyuttopdf --help
 - `--target any|acrobat|sumatra|pdfjs|pdfium`: 対象ビューアー
 - `--brotli` / `--no-brotli`: BrotliDecode で圧縮する／しない（PDF 2.0 拡張。読めるビューアーが限られる）
 - `--inline-forms` / `--no-inline-forms`: 1 回だけ使われる Form XObject を展開する／しない（既定で展開）
-- `--aggressive`: 透明度グループも畳む（半透明の重なり合成が変わる場合がある）
+- `--aggressive`: 透明度グループも平坦化する（半透明の重なり合成が変わる場合がある）
 - `--via-gs`: インストール済み Ghostscript で再蒸留する（構造や注釈は失われる）
 - `--analyze`: 圧縮せずにストリーム内訳・実効 DPI・制約・推奨手段を表示する
-- `--best` / `--best=all`: 解析で候補を絞って（`--best=all` は 5 候補すべて）並列試行し、最小の結果を採用する（`--gray` 等の色変換も引き継ぐ）
+- `--best` / `--best=all`: 解析で候補を絞って（`--best=all` は `standard`、`strong`、`--via-gs`、`--chain gs,strong`、`--chain strong,gs` の 5 候補すべて）並列試行し、最小の結果を採用する（`--gray` 等の色変換も引き継ぐ）
 - `--chain C`: `gs,strong` や `strong,gs` のように多段組み合わせ圧縮を実行する（段は `standard|strong|redistill|gs` から 2～4 段）
 - `--gs-path PATH`: Ghostscript の実行ファイル（既定は環境変数 `GYUTTOPDF_GS`、次に PATH 上の `gs`、Windows では `gswin64c`、`gswin32c` の順）
 - `--strict`: 警告になる変換がある場合はエラーで止める
 - `--allow-larger`: 出力が入力より大きい場合でも変換結果を書く
 - `--force`: 署名付き PDF でも処理する（署名は無効になる）
 
-オプションの組み合わせは処理前に検証します。色変換の複数指定、対になるフラグの同時指定、`--flatten` と `--strip-annotations` の同時指定、pdfua-1 と構造ツリー除去の組み合わせ、pdfa-2b / pdfx-4 / pdfua-1 と合わない `--compat`、サブセットと `--brotli` の組み合わせ、Brotli を読めない対象ビューアーへの `--brotli` の指定、`--aggressive` と `--no-inline-forms` の同時指定、`--via-gs` と `--pdfa` / `--subset` / 注釈・JavaScript の扱いの指定は、書き出し前にエラーで終了します。
+オプションの組み合わせは処理前に検証します。次の組み合わせを指定した場合、gyuttopdf は出力ファイルを書き出さず、エラーで終了します。
+
+- 色変換オプションの複数指定
+- 対になるフラグの同時指定
+- `--flatten` と `--strip-annotations` の同時指定
+- `pdfua-1` と構造ツリー除去の組み合わせ
+- `pdfa-2b`、`pdfx-4`、`pdfua-1` と合わない `--compat`
+- サブセット指定と `--brotli` の組み合わせ
+- BrotliDecode を読めない対象ビューアーへの `--brotli` の指定
+- `--aggressive` と `--no-inline-forms` の同時指定
+- `--via-gs` と `--pdfa`、`--subset`、注釈・JavaScript オプションの組み合わせ
 
 情報が失われる変換では警告を表示します。構造ツリーの除去、色変換、注釈・JavaScript・添付の除去、フォームの焼き込み、サブセット適合宣言の除去、BrotliDecode 入力の Flate への変換、縮小できなかった場合に入力ファイルを変更せずに出力することが対象です。`--strict` を指定すると、これらの変換はエラーになり、処理を終了します。
 
@@ -111,9 +121,9 @@ gyuttopdf --help
 
 フォントのサブセット化が中心です。Type0 / CIDFontType2 / Identity-H・V の埋め込み TrueType では、ページ、Form XObject、注釈の外観、Type3 CharProcs の描画コマンドから使用中の CID を集め、使われていないグリフを `subsetter`（typst、MIT OR Apache-2.0）で除去します。ページ側の CID は変更せず、`/CIDToGIDMap` を作り直します。
 
-単純フォント（PDF 仕様の simple font。1 バイトコードで文字を指定するフォント）については、Office 系の PDF で CID フォントと単純フォントが同じ FontFile2 を共有している場合があるため、単純フォントを先に Type0 へ変換します。変換しないと、共有されているフォントファイルをサブセット化できません。同じフォントのサブセットが複数ある場合は、グリフの和集合を持つ 1 つのフォントに統合します。Microsoft Print To PDF では DescendantFonts と FontDescriptor が直接辞書として書かれており、間接オブジェクトへ昇格させるまではサブセット化が適用されませんでした。実例として、Microsoft Print To PDF で作られた 748,532 バイトの 2 ページのファイルでは、昇格前は strong でも 672,261 バイトでした。昇格後はフォント 4 件がサブセット化され、strong で 98,032 バイトになりました。
+単純フォントは PDF 仕様の simple font で、1 バイトコードで文字を指定するフォントです。Office 系の PDF では CID フォントと単純フォントが同じ FontFile2 を共有している場合があるため、単純フォントを先に Type0 へ変換します。変換しないと、共有されているフォントファイルをサブセット化できません。同じフォントのサブセットが複数ある場合は、グリフの和集合を持つ 1 つのフォントに統合します。Microsoft Print to PDF では DescendantFonts と FontDescriptor が直接辞書として書かれており、間接オブジェクトへ昇格させるまではサブセット化が適用されませんでした。実例として、Microsoft Print to PDF で作られた 748,532 バイトの 2 ページのファイルでは、昇格前は strong でも 672,261 バイトでした。昇格後はフォント 4 件がサブセット化され、strong で 98,032 バイトになりました。
 
-素の CFF（CIDFontType0）では、使用中のグリフだけを残し、charset と FDSelect を作り直します。埋め込み Type1 フォントは、使用中のグリフだけを残して CFF（Type1C）へ変換します。eexec と CharStrings の復号、Type2 CharString への変換、CFF の構築は、いずれも自前で実装しています。AcroForm のフォントでは ASCII の範囲と既存の入力値だけを残すため、後から日本語を入力するとグリフが不足する場合があります。
+直接埋め込まれた CFF（CIDFontType0）では、使用中のグリフだけを残し、charset と FDSelect を作り直します。埋め込み Type1 フォントは、使用中のグリフだけを残して CFF（Type1C）へ変換します。eexec と CharStrings の復号、Type2 CharString への変換、CFF の構築は、いずれも自前で実装しています。AcroForm のフォントでは ASCII の範囲と既存の入力値だけを残すため、後から日本語を入力するとグリフが不足する場合があります。
 
 1 回だけ使われる Form XObject は、呼び出し側のコンテンツへ展開し、資源名を付け替えます。透明度グループでは、呼び出し側で設定されたアルファを、グループ内部の ExtGState へ掛け直す必要があります。isolated または knockout のグループ、レイヤー、パターン、ソフトマスク、注釈の外観、複数回使われる Form XObject は展開しません。`--aggressive` を指定すると透明度グループも展開しますが、半透明の要素が重なる部分の合成結果が変わる場合があります。
 
@@ -121,15 +131,15 @@ gyuttopdf --help
 
 描画コマンドも短縮します。DeviceRGB で R = G = B となる `sc` / `SC` は `g` / `G` へ置き換えます。`g` は色空間を変更するため、灰色以外の色が現れた時点で元の色空間の指定を再び出力します。軸に平行な矩形を描く `m l l l h` は `re` へ置き換え、実数は小数第 4 位まで丸めます。書き換えたストリームは読み戻して元の演算子列と比較し、一致しない場合は書き換えません。
 
-その他の処理として、すべての辞書から `/Metadata` と `/PieceInfo` を除去し、ページから `/Thumb` を除去します。`--keep-metadata` を指定すると `/Metadata` を保持します。注釈、JavaScript、添付ファイルの除去と、フォームおよび注釈の外観をページへ焼き込む処理にも対応しています。リンクの `/GoTo` と `/URI` は保持します。色変換はグレー、RGB、CMYK の間で行い、ICC プロファイルを用いない単純な変換式を使います。シェーディングとパターンは色変換の対象外です。PDF/A に寄せた整形では、出力インテントと XMP の pdfaid を追加し、JavaScript と添付ファイルを除去して、埋め込まれていないフォントを一覧表示します。出力インテントに含める sRGB の ICC プロファイルは自前で生成しています。入力ファイルの PDF 版とサブセットへの適合の主張は検出して表示し、出力で主張しない適合宣言は XMP から除去します。BrotliDecode で圧縮された入力は Flate へ変換します。この変換では、ファイルサイズが増える場合でも変換結果を出力します。
+その他の処理として、すべての辞書から `/Metadata` と `/PieceInfo` を除去し、ページから `/Thumb` を除去します。`--keep-metadata` を指定すると `/Metadata` を保持します。注釈、JavaScript、添付ファイルの除去と、フォームおよび注釈の外観をページへ焼き込む処理にも対応しています。リンクの `/GoTo` と `/URI` は保持します。色変換はグレー、RGB、CMYK の間で行い、ICC プロファイルを用いない単純な変換式を使います。シェーディングとパターンは色変換の対象外です。PDF/A に寄せた整形では、出力インテントと XMP の pdfaid を追加し、JavaScript と添付ファイルを除去して、埋め込まれていないフォントを一覧表示します。出力インテントに含める sRGB の ICC プロファイルは自前で生成しています。入力ファイルの PDF 版とサブセットへの適合の主張は検出して表示し、出力ファイルで宣言しない適合区分は XMP から除去します。BrotliDecode で圧縮された入力は Flate へ変換します。この変換では、ファイルサイズが増える場合でも変換結果を出力します。
 
 ストリームは Flate の最高圧縮レベルで再圧縮し、`--brotli` を指定した場合は Brotli の品質 9 で圧縮します。内容が同一のオブジェクトは統合し、幅配列 `/W` と ToUnicode CMap は短い形式へ書き換えます。不要なオブジェクトは除去し、オブジェクトストリームと xref ストリームを用いて出力します。lopdf が無圧縮で出力する xref ストリームは、出力後に圧縮します。
 
-次の 2 つの処理は、明示的に指定した場合にのみ実行します。`--strip-structure` は構造ツリーを除去するため、読み上げに使う情報が失われます。`--strip-hinting` は TrueType のヒンティングを除去します。事前の調査では、ヒンティング除去によりフォントファイルの合計が業務文書 A で 152,830 バイトから 81,792 バイト程度、講義資料で 75,288 バイトから 47,188 バイト程度まで減る見込みでした。実装では name テーブルを残すため、実際の削減はこれより少し小さくなります。ただし小さい文字の線が細くなる場合があり、Windows の Acrobat 等での見え方は確認できていません。
+次の 2 つの処理は、明示的に指定した場合にのみ実行します。`--strip-structure` は構造ツリーを除去するため、読み上げに使う情報が失われます。`--strip-hinting` は TrueType のヒンティングを除去します。事前の調査では、ヒンティング除去によりフォントファイルの合計が業務文書 A で 152,830 バイトから 81,792 バイト程度、講義資料で 75,288 バイトから 47,188 バイト程度まで減る見込みでした。実装では name テーブルを残すため、実際の削減量は事前調査の見込みより小さくなります。実装後のフォント合計は、個別には測定していません。ただし小さい文字の線が細くなる場合があり、Windows の Acrobat 等での見え方は確認できていません。
 
 ## 対応範囲と制限事項
 
-使う前に知っておいていただきたい制限もあります。暗号化された PDF には対応していません。署名付き PDF は `--force` を指定した場合に限り処理し、署名は無効になります。
+暗号化された PDF には対応していません。暗号化されたファイルを指定すると、出力ファイルを書き出さず、エラーで終了します。署名付き PDF は `--force` を指定した場合に限り処理し、署名は無効になります。
 
 JPEG 2000、JBIG2、CCITT の画像、CMYK の JPEG、Lab の画像は変換せずに保持します。PDF の版を下げる変換でも保持し、その旨を警告に表示します。WebP、AVIF、JPEG XL は PDF の仕様に含まれていないため使用しません。MacExpertEncoding または PDFDocEncoding の単純フォントと、グリフを特定できないコードを含むフォントは変換せず、共有する FontFile2 も変更しません。CID-keyed ではない CFF と、定義済みの charset を持つ CFF はサブセット化しません。
 
@@ -143,15 +153,17 @@ zopfli は使用していません。この文書の測定対象では効果を�
 
 ## ライセンス
 
-利用と再配布の条件は MIT ライセンスに従います。直接の依存関係は次のとおりで、いずれも許諾ライセンスです。
+利用と再配布の条件は MIT ライセンスに従います。直接の依存関係は次のとおりで、いずれもパーミッシブライセンスです。
 
-- `lopdf` 0.48.0 — MIT
-- `subsetter` 0.2.6 — MIT OR Apache-2.0
-- `image` 0.25.10 — MIT OR Apache-2.0
-- `flate2` 1.2.0 — MIT OR Apache-2.0
-- `jpeg-encoder` 0.7.1 — (MIT OR Apache-2.0) AND IJG
-- `brotli` 9.1.6 — BSD-3-Clause AND MIT
+- `lopdf` 0.48.0（MIT）
+- `subsetter` 0.2.6（MIT OR Apache-2.0）
+- `image` 0.25.10（MIT OR Apache-2.0）
+- `flate2` 1.2.0（MIT OR Apache-2.0）
+- `jpeg-encoder` 0.7.1（(MIT OR Apache-2.0) AND IJG）
+- `brotli` 9.1.6（BSD-3-Clause AND MIT）
 
 推移的依存 117 件についても確認し、GPL または AGPL の適用を強制するものはありませんでした。`r-efi` は MIT、Apache-2.0、LGPL-2.1-or-later のいずれかを選択でき、MIT を選択できます。Ghostscript（AGPLv3）は同梱しておらず、そのコードも使用していません。グリフ名の表は Adobe Glyph List（BSD ライセンス）から生成しました。
 
-ソースファイルは、`cargo fmt` の適用後に 1 ファイル 550 行以内となるよう分割しています。`cargo clippy --release --all-targets -- -D warnings` と `cargo test --release` を通っています。
+## 開発
+
+ソースファイルは、`cargo fmt` の適用後に 1 ファイル 550 行以内となるよう分割しています。`cargo clippy --release --all-targets -- -D warnings` と `cargo test --release` はいずれも通過しています。

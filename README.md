@@ -4,7 +4,7 @@ gyuttopdf is a command-line tool that reduces the size of PDF files (version 0.6
 
 [日本語](README.ja.md)
 
-This tool was written to test how far the techniques described in a Zenn article, "[Beating Ghostscript, the 40-year industry standard, with a hand-written Rust implementation](https://zenn.dev/ikora/articles/b50ca6275eddc9)", would go as a command-line program. The application described in the article, Karui, is not open source, so only the techniques were used as a reference and the code was written independently. All dependencies are permissively licensed.
+This tool was written to test how far the techniques described in a Japanese article on Zenn, 「[約40年続く業界標準Ghostscriptを、Rust 自前実装で抜いた話](https://zenn.dev/ikora/articles/b50ca6275eddc9)」 (roughly, "Outperforming Ghostscript, the 40-year industry standard, with a from-scratch Rust implementation"), would go as a command-line program. The application described in the article, Karui, is not open source, so only the techniques were used as a reference and the code was written independently. The author of this tool has no connection to the article's author. All dependencies are permissively licensed.
 
 Ghostscript interprets each page and rebuilds the document. gyuttopdf keeps the original objects and reduces them in place, so the structure tree, annotations, and forms are preserved. Elements that cannot be converted equivalently are left unchanged, and a note explains the reason. Use gyuttopdf when you need to reduce the file size while preserving the structure tree and annotations. When redistillation is required, `--via-gs` passes the file to an installed copy of Ghostscript. The `--chain gs,strong` option applies Ghostscript and gyuttopdf in sequence.
 

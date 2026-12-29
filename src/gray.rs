@@ -1,0 +1,406 @@
+use crate::*;
+
+// 色変換 (--gray / --rgb / --cmyk)。Ghostscript の
+// ColorConversionStrategy 相当。画像は images.rs 側で変換し、ここでは
+// 描画コマンドの色指定と注釈の色を対象の色空間へ寄せる。
+// 変換式は ICC を使わない単純なもので、色の正確さは保証しない。
+// シェーディングやパターンの色は対象外。
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ColorTarget {
+  Gray,
+  Rgb,
+  Cmyk,
+}
+
+/// 元の色空間の種類。Keep は変換しないもの
+/// (Indexed / Separation / Pattern / DeviceN / 不明)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SrcKind {
+  Gray,
+  Rgb,
+  Cmyk,
+  Keep,
+}
+
+fn luminance(r: f64, g: f64, b: f64) -> f64 {
+  // ITU-R BT.601
+  0.299 * r + 0.587 * g + 0.114 * b
+}
+
+fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+  [
+    1.0 - (c + k).min(1.0),
+    1.0 - (m + k).min(1.0),
+    1.0 - (y + k).min(1.0),
+  ]
+}
+
+fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> [f64; 4] {
+  let k = 1.0 - r.max(g).max(b);
+  if k >= 1.0 {
+    return [0.0, 0.0, 0.0, 1.0];
+  }
+  [
+    (1.0 - r - k) / (1.0 - k),
+    (1.0 - g - k) / (1.0 - k),
+    (1.0 - b - k) / (1.0 - k),
+    k,
+  ]
+}
+
+/// 色値を対象へ変換する。変換不要なら None。
+fn convert_values(v: &[f64], src: SrcKind, target: ColorTarget) -> Option<Vec<f64>> {
+  let clamp = |x: f64| x.clamp(0.0, 1.0);
+  match (src, target) {
+    (SrcKind::Rgb, ColorTarget::Gray) if v.len() == 3 => {
+      Some(vec![clamp(luminance(v[0], v[1], v[2]))])
+    }
+    (SrcKind::Cmyk, ColorTarget::Gray) if v.len() == 4 => {
+      let [r, g, b] = cmyk_to_rgb(v[0], v[1], v[2], v[3]);
+      Some(vec![clamp(luminance(r, g, b))])
+    }
+    (SrcKind::Cmyk, ColorTarget::Rgb) if v.len() == 4 => Some(
+      cmyk_to_rgb(v[0], v[1], v[2], v[3])
+        .iter()
+        .map(|&x| clamp(x))
+        .collect(),
+    ),
+    (SrcKind::Rgb, ColorTarget::Cmyk) if v.len() == 3 => Some(
+      rgb_to_cmyk(v[0], v[1], v[2])
+        .iter()
+        .map(|&x| clamp(x))
+        .collect(),
+    ),
+    (SrcKind::Gray, ColorTarget::Cmyk) if v.len() == 1 => {
+      Some(vec![0.0, 0.0, 0.0, clamp(1.0 - v[0])])
+    }
+    // Gray→Rgb は DeviceGray のまま残す。その他は変換不要か対象外
+    _ => None,
+  }
+}
+
+fn target_space(target: ColorTarget) -> &'static [u8] {
+  match target {
+    ColorTarget::Gray => b"DeviceGray",
+    ColorTarget::Rgb => b"DeviceRGB",
+    ColorTarget::Cmyk => b"DeviceCMYK",
+  }
+}
+
+fn target_op(target: ColorTarget, stroke: bool) -> &'static str {
+  match (target, stroke) {
+    (ColorTarget::Gray, false) => "g",
+    (ColorTarget::Gray, true) => "G",
+    (ColorTarget::Rgb, false) => "rg",
+    (ColorTarget::Rgb, true) => "RG",
+    (ColorTarget::Cmyk, false) => "k",
+    (ColorTarget::Cmyk, true) => "K",
+  }
+}
+
+fn nums(op: &Operation) -> Vec<f64> {
+  op.operands
+    .iter()
+    .filter_map(|o| o.as_float_f64().ok())
+    .collect()
+}
+
+fn color_op(name: &str, values: &[f64]) -> Operation {
+  Operation::new(
+    name,
+    values.iter().map(|&v| number(v.clamp(0.0, 1.0))).collect(),
+  )
+}
+
+/// 色空間名から成分数と種類を推定する。分からないものは None。
+fn classify(
+  doc: &Document,
+  resources: Option<&Dictionary>,
+  name: &[u8],
+) -> Option<(usize, SrcKind)> {
+  match name {
+    b"DeviceGray" | b"CalGray" => Some((1, SrcKind::Gray)),
+    b"DeviceRGB" | b"CalRGB" => Some((3, SrcKind::Rgb)),
+    b"DeviceCMYK" => Some((4, SrcKind::Cmyk)),
+    // Lab は成分の意味が違うので触らない
+    b"Lab" => Some((3, SrcKind::Keep)),
+    b"Pattern" => None,
+    _ => {
+      let cs_dict = resources
+        .and_then(|r| get(doc, r, b"ColorSpace"))
+        .and_then(dict_of)?;
+      let cs = cs_dict.get(name).ok()?;
+      let (_, resolved) = deref(doc, cs)?;
+      if let Ok(arr) = resolved.as_array() {
+        let head = arr.first()?.as_name().ok()?;
+        return match head {
+          // ICCBased は成分数だけで種類を近似する
+          b"ICCBased" => {
+            let (_, profile) = deref(doc, arr.get(1)?)?;
+            let n = get_i64(doc, dict_of(profile)?, b"N")? as usize;
+            let kind = match n {
+              1 => SrcKind::Gray,
+              3 => SrcKind::Rgb,
+              4 => SrcKind::Cmyk,
+              _ => SrcKind::Keep,
+            };
+            Some((n, kind))
+          }
+          b"Indexed" | b"I" | b"Separation" => Some((1, SrcKind::Keep)),
+          b"DeviceN" => arr
+            .get(1)
+            .and_then(|o| o.as_array().ok())
+            .map(|a| (a.len(), SrcKind::Keep)),
+          b"CalGray" => Some((1, SrcKind::Gray)),
+          b"CalRGB" => Some((3, SrcKind::Rgb)),
+          b"Lab" => Some((3, SrcKind::Keep)),
+          b"Pattern" => None,
+          _ => None,
+        };
+      }
+      if let Ok(n) = resolved.as_name() {
+        return classify(doc, None, n);
+      }
+      None
+    }
+  }
+}
+
+/// 塗り / 線の状態: 元の色空間の成分数と種類、変換対象かどうか。
+#[derive(Clone, Copy)]
+struct Side {
+  comps: usize,
+  kind: SrcKind,
+  convert: bool,
+}
+
+/// 演算子列の色指定を対象の色空間へ変換する。
+fn convert_operations(
+  doc: &Document,
+  ops: &[Operation],
+  resources: Option<&Dictionary>,
+  target: ColorTarget,
+) -> Vec<Operation> {
+  let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
+  let mut fill: Option<Side> = None;
+  let mut stroke: Option<Side> = None;
+  let mut stack: Vec<(Option<Side>, Option<Side>)> = Vec::new();
+  for op in ops {
+    match op.operator.as_str() {
+      "q" => {
+        stack.push((fill, stroke));
+        out.push(op.clone());
+      }
+      "Q" => {
+        if let Some((f, s)) = stack.pop() {
+          fill = f;
+          stroke = s;
+        }
+        out.push(op.clone());
+      }
+      // 直接の色指定演算子
+      "g" | "G" | "rg" | "RG" | "k" | "K" => {
+        let is_stroke = op.operator.chars().next().is_some_and(|c| c.is_uppercase());
+        let (comps, kind) = match op.operator.to_lowercase().as_str() {
+          "g" => (1, SrcKind::Gray),
+          "rg" => (3, SrcKind::Rgb),
+          _ => (4, SrcKind::Cmyk),
+        };
+        let v = nums(op);
+        let converted = if v.len() == comps {
+          convert_values(&v, kind, target)
+        } else {
+          None
+        };
+        let did_convert = converted.is_some();
+        match converted {
+          Some(values) => out.push(color_op(target_op(target, is_stroke), &values)),
+          None => out.push(op.clone()),
+        }
+        // 後続の sc/SC はこの演算子が決めた色空間の成分で来る
+        let side = Side {
+          comps,
+          kind,
+          convert: did_convert,
+        };
+        if is_stroke {
+          stroke = Some(side);
+        } else {
+          fill = Some(side);
+        }
+      }
+      "cs" | "CS" => {
+        let is_stroke = op.operator == "CS";
+        let name = op.operands.first().and_then(|o| o.as_name().ok());
+        let classified = name.and_then(|n| classify(doc, resources, n));
+        // 変換が要る色空間かどうかは、代表値で判定する
+        let convert = classified
+          .is_some_and(|(comps, kind)| convert_values(&vec![0.5; comps], kind, target).is_some());
+        let side = classified.map(|(comps, kind)| Side {
+          comps,
+          kind,
+          convert,
+        });
+        if is_stroke {
+          stroke = side;
+        } else {
+          fill = side;
+        }
+        if convert {
+          out.push(Operation::new(
+            &op.operator,
+            vec![Object::Name(target_space(target).to_vec())],
+          ));
+        } else {
+          out.push(op.clone());
+        }
+      }
+      "sc" | "scn" | "SC" | "SCN" => {
+        let is_stroke = op.operator.starts_with('S');
+        let side = if is_stroke { stroke } else { fill };
+        let v = nums(op);
+        // パターン名を含む scn は触らない
+        let has_name = op.operands.iter().any(|o| o.as_name().is_ok());
+        let converted = match side {
+          Some(s) if s.convert && !has_name && v.len() == s.comps => {
+            convert_values(&v, s.kind, target)
+          }
+          _ => None,
+        };
+        match converted {
+          Some(values) => out.push(color_op(target_op(target, is_stroke), &values)),
+          None => out.push(op.clone()),
+        }
+      }
+      _ => out.push(op.clone()),
+    }
+  }
+  out
+}
+
+/// 全コンテンツストリームと注釈の色を対象の色空間へ変換する。
+pub(crate) fn convert_colors(
+  doc: &mut Document,
+  contexts: &[Context],
+  target: ColorTarget,
+  stats: &mut Stats,
+) {
+  let mut seen: HashSet<ObjectId> = HashSet::new();
+  let mut skipped = 0;
+  for ctx in contexts {
+    if !seen.insert(ctx.stream_id) {
+      continue;
+    }
+    let Some(ops) = parse_content(doc, ctx.stream_id) else {
+      skipped += 1;
+      continue;
+    };
+    if ops.iter().any(|op| op.operator == "BI") {
+      skipped += 1;
+      continue;
+    }
+    let converted = convert_operations(doc, &ops, ctx.resources.as_ref(), target);
+    let encoded = Content {
+      operations: converted,
+    }
+    .encode();
+    if let Ok(encoded) = encoded
+      && let Some(stream) = doc
+        .objects
+        .get_mut(&ctx.stream_id)
+        .and_then(|o| o.as_stream_mut().ok())
+    {
+      stream.set_plain_content(encoded);
+    }
+  }
+  if skipped > 0 {
+    stats.notes.push(format!(
+      "色変換できないコンテンツストリームが{skipped}件ある (元の色が残る場合がある)"
+    ));
+  }
+  // 注釈の /C (枠色) と /IC (内部色)。成分数で色空間が決まる
+  for obj in doc.objects.values_mut() {
+    if let Some(d) = dict_of_mut(obj) {
+      for key in [b"C".as_slice(), b"IC"] {
+        if let Some(arr) = d.get(key).ok().and_then(|o| o.as_array().ok()).cloned() {
+          let v: Vec<f64> = arr.iter().filter_map(|o| o.as_float_f64().ok()).collect();
+          let kind = match v.len() {
+            1 => SrcKind::Gray,
+            3 => SrcKind::Rgb,
+            4 => SrcKind::Cmyk,
+            _ => SrcKind::Keep,
+          };
+          if let Some(values) = convert_values(&v, kind, target) {
+            d.set(
+              String::from_utf8_lossy(key).into_owned(),
+              Object::Array(values.iter().map(|&x| number(x.clamp(0.0, 1.0))).collect()),
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn ops(list: &[(&str, &[f64])]) -> Vec<Operation> {
+    list
+      .iter()
+      .map(|(name, values)| color_op(name, values))
+      .collect()
+  }
+
+  fn names(ops: &[Operation]) -> Vec<&str> {
+    ops.iter().map(|o| o.operator.as_str()).collect()
+  }
+
+  #[test]
+  fn cmyk_to_rgb_and_gray() {
+    let doc = Document::new();
+    let input = ops(&[("k", &[0.0, 1.0, 1.0, 0.0]), ("RG", &[1.0, 0.0, 0.0])]);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    assert_eq!(names(&out), ["rg", "RG"]);
+    assert_eq!(nums(&out[0]), [1.0, 0.0, 0.0]);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Gray);
+    assert_eq!(names(&out), ["g", "G"]);
+  }
+
+  #[test]
+  fn rgb_and_gray_to_cmyk() {
+    let doc = Document::new();
+    let input = ops(&[("rg", &[1.0, 0.0, 0.0]), ("g", &[0.25])]);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Cmyk);
+    assert_eq!(names(&out), ["k", "k"]);
+    assert_eq!(nums(&out[0]), [0.0, 1.0, 1.0, 0.0]);
+    assert_eq!(nums(&out[1]), [0.0, 0.0, 0.0, 0.75]);
+    // RGB対象では灰色はそのまま
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    assert_eq!(names(&out), ["rg", "g"]);
+  }
+
+  #[test]
+  fn cs_sc_state_is_tracked() {
+    let doc = Document::new();
+    let mut input = vec![Operation::new(
+      "cs",
+      vec![Object::Name(b"DeviceCMYK".to_vec())],
+    )];
+    input.extend(ops(&[("sc", &[0.0, 1.0, 1.0, 0.0])]));
+    input.push(Operation::new(
+      "CS",
+      vec![Object::Name(b"DeviceRGB".to_vec())],
+    ));
+    input.extend(ops(&[("SC", &[0.0, 0.0, 1.0])]));
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    assert_eq!(names(&out), ["cs", "rg", "CS", "SC"]);
+    assert_eq!(
+      out[0].operands[0].as_name().unwrap(),
+      b"DeviceRGB".as_slice()
+    );
+    assert_eq!(nums(&out[1]), [1.0, 0.0, 0.0]);
+  }
+}

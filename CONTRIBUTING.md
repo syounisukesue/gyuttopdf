@@ -1,16 +1,16 @@
 # Contributing
 
-Bug reports first, because they shape everything else here.
+Bug reports are welcome, and they help decide what to work on next. Please
+include the command that was run, the expected result, and the actual result.
+A small PDF file that reproduces the problem is more useful than a long
+description. If the file contains private information, do not attach it.
+Instead, name the application that produced it and the export settings that
+were used. The output of `gyuttopdf --analyze` for the input file is also
+helpful.
 
-Include the command you ran. Say what you expected and what happened instead.
-A small PDF that reproduces the problem beats a long description. If the file
-has anything private in it, do not attach it. Name the application that made
-it and the export settings instead. The output of `gyuttopdf --analyze` on the
-input helps either way.
-
-Odd compression results count as bugs too. A file that grows, a font that
-loses glyphs, a page that renders differently after processing: report those
-the same way.
+Unexpected compression results should also be reported as bugs. This includes
+files that become larger, fonts that lose glyphs, and pages that render
+differently after processing.
 
 ## Building
 
@@ -21,24 +21,28 @@ cargo clippy --release --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Source files stay within 550 lines after `cargo fmt`. When a change pushes a
-file past that, split it along the module boundaries that are already there.
+Source files should remain within 550 lines after `cargo fmt` is applied.
+When a change would exceed this limit, split the file along the existing
+module boundaries.
 
-## Rules I am not flexible about
+## Requirements
 
-A conversion that cannot be done equivalently gets skipped and reported. It
-never gets applied quietly. New optimizations follow the same rule: unsure
-means skip the object and add a note.
+A conversion that cannot be done equivalently is skipped and reported. It is
+never applied without notice. New optimizations follow the same rule. When
+equivalence is uncertain, skip the object and add a note explaining the
+reason.
 
-Losses warn. `--strict` stops on them.
+Conversions that lose information produce warnings, and `--strict` stops
+processing when they occur.
 
-Dependencies stay permissively licensed. Ghostscript runs as an external
-program only, and none of its code goes in. JPEG 2000 and JBIG2 support is
-out of scope, so pull requests adding either will not land.
+Dependencies must remain permissively licensed. Ghostscript is used only as an
+external program, and none of its code is included. JPEG 2000 and JBIG2
+support is out of scope, so pull requests adding either will not be merged.
 
 ## Pull requests
 
-One change per pull request. Describe what it does and how you checked it.
-Compression changes need before and after sizes on at least one real PDF.
-Confirm the output passes `qpdf --check` and renders the same, image
-re-encoding aside.
+Please limit each pull request to one change. Describe what the change does
+and how it was checked. For compression changes, include the sizes before and
+after the change for at least one real PDF file. Confirm that the output
+passes `qpdf --check` and renders the same as the input, apart from
+differences caused by image re-encoding.

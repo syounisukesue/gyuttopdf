@@ -111,7 +111,7 @@ gyuttopdf --help
 
 フォントのサブセット化が中心です。Type0 / CIDFontType2 / Identity-H・V の埋め込み TrueType では、ページ、Form XObject、注釈の外観、Type3 CharProcs の描画コマンドから使用中の CID を集め、使われていないグリフを `subsetter`（typst、MIT OR Apache-2.0）で除去します。ページ側の CID は変更せず、`/CIDToGIDMap` を作り直します。
 
-単純フォントについては、Office 系の PDF で CID フォントと単純フォントが同じ FontFile2 を共有している場合があるため、単純フォントを先に Type0 へ変換します。変換しないと、共有されているフォントファイルをサブセット化できません。同じフォントのサブセットが複数ある場合は、グリフの和集合を持つ 1 つのフォントに統合します。Microsoft Print To PDF では DescendantFonts と FontDescriptor が直接辞書として書かれており、間接オブジェクトへ昇格させるまではサブセット化が適用されませんでした。実例として、Microsoft Print To PDF で作られた 748,532 バイトの 2 ページのファイルでは、昇格前は strong でも 672,261 バイトでした。昇格後はフォント 4 件がサブセット化され、strong で 98,032 バイトになりました。
+単純フォント（PDF 仕様の simple font。1 バイトコードで文字を指定するフォント）については、Office 系の PDF で CID フォントと単純フォントが同じ FontFile2 を共有している場合があるため、単純フォントを先に Type0 へ変換します。変換しないと、共有されているフォントファイルをサブセット化できません。同じフォントのサブセットが複数ある場合は、グリフの和集合を持つ 1 つのフォントに統合します。Microsoft Print To PDF では DescendantFonts と FontDescriptor が直接辞書として書かれており、間接オブジェクトへ昇格させるまではサブセット化が適用されませんでした。実例として、Microsoft Print To PDF で作られた 748,532 バイトの 2 ページのファイルでは、昇格前は strong でも 672,261 バイトでした。昇格後はフォント 4 件がサブセット化され、strong で 98,032 バイトになりました。
 
 素の CFF（CIDFontType0）では、使用中のグリフだけを残し、charset と FDSelect を作り直します。埋め込み Type1 フォントは、使用中のグリフだけを残して CFF（Type1C）へ変換します。eexec と CharStrings の復号、Type2 CharString への変換、CFF の構築は、いずれも自前で実装しています。AcroForm のフォントでは ASCII の範囲と既存の入力値だけを残すため、後から日本語を入力するとグリフが不足する場合があります。
 

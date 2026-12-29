@@ -87,8 +87,8 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--strip-attachments`: drop embedded files
 - `--flatten`: bake form and annotation appearances into the page
 - `--linearize` / `--no-linearize`: linearize or not
-- `--pdfa`: shape toward PDF/A-2b (conformance is not guaranteed)
-- `--subset pdfa-2b|pdfx-4|pdfua-1`: shape toward a subset standard (conformance is not guaranteed)
+- `--pdfa`: shape toward PDF/A-2b (does not guarantee conformance)
+- `--subset pdfa-2b|pdfx-4|pdfua-1`: shape toward a subset standard (does not guarantee conformance)
 - `--compat 1.4|1.5|1.6|1.7|2.0`: output PDF version (1.4 disables object streams)
 - `--target any|acrobat|sumatra|pdfjs|pdfium`: target viewer
 - `--brotli` / `--no-brotli`: compress with BrotliDecode or not (a PDF 2.0 extension that few viewers can read)
@@ -147,7 +147,7 @@ Encrypted PDF files are not supported. gyuttopdf exits with an error and writes 
 
 JPEG 2000, JBIG2, and CCITT images, CMYK JPEG images, and Lab images are preserved without conversion. They are also preserved when converting to an older PDF version, and a warning is displayed. WebP, AVIF, and JPEG XL are not part of the PDF specification and are not used. Simple fonts using MacExpertEncoding or PDFDocEncoding, and fonts containing codes that cannot be mapped to glyphs, are not converted, and any FontFile2 shared with them is left unchanged. CFF fonts that are not CID-keyed, and those with a predefined charset, are not subset.
 
-For PDF/A, PDF/X, and PDF/UA, only shaping of the file format and display of notes are performed, and conformance is not guaranteed. PDF/X and PDF/UA handling consists mainly of preserving color and structure. Output intents and tagging are not validated.
+For PDF/A, PDF/X, and PDF/UA, gyuttopdf only shapes the file format and displays notes; it does not guarantee conformance. PDF/X and PDF/UA handling consists mainly of preserving color and structure. Output intents and tagging are not validated.
 
 BrotliDecode is an extension to PDF 2.0. Files using it cannot be opened with the default settings of Acrobat, PDF.js, or PDFium. They can be read by SumatraPDF, viewers based on MuPDF, and Ghostscript.
 

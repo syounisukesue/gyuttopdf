@@ -87,8 +87,8 @@ gyuttopdf --help
 - `--strip-attachments`: 添付ファイルを除去する
 - `--flatten`: フォームと注釈の外観をページへ焼き込む
 - `--linearize` / `--no-linearize`: 線形化する／しない
-- `--pdfa`: PDF/A-2b 寄りに整形する（適合の保証はない）
-- `--subset pdfa-2b|pdfx-4|pdfua-1`: サブセット向けに整形する（適合の保証はない）
+- `--pdfa`: PDF/A-2b 寄りに整形する（適合は保証しない）
+- `--subset pdfa-2b|pdfx-4|pdfua-1`: サブセット向けに整形する（適合は保証しない）
 - `--compat 1.4|1.5|1.6|1.7|2.0`: 出力する PDF 版（1.4 ではオブジェクトストリームなし）
 - `--target any|acrobat|sumatra|pdfjs|pdfium`: 対象ビューアー
 - `--brotli` / `--no-brotli`: BrotliDecode で圧縮する／しない（PDF 2.0 拡張。読めるビューアーが限られる）
@@ -143,7 +143,7 @@ gyuttopdf --help
 
 JPEG 2000、JBIG2、CCITT の画像、CMYK の JPEG、Lab の画像は変換せずに保持します。PDF の版を下げる変換でも保持し、その旨を警告に表示します。WebP、AVIF、JPEG XL は PDF の仕様に含まれていないため使用しません。MacExpertEncoding または PDFDocEncoding の単純フォントと、グリフを特定できないコードを含むフォントは変換せず、共有する FontFile2 も変更しません。CID-keyed ではない CFF と、定義済みの charset を持つ CFF はサブセット化しません。
 
-PDF/A、PDF/X、PDF/UA については、形式の整形と注記の表示までを行い、適合しているかどうかは保証できません。PDF/X と PDF/UA では色と構造の保持が中心であり、出力インテントやタグ付けの検証は行いません。
+PDF/A、PDF/X、PDF/UA については、形式の整形と注記の表示までを行い、適合は保証しません。PDF/X と PDF/UA では色と構造の保持が中心であり、出力インテントやタグ付けの検証は行いません。
 
 BrotliDecode は PDF 2.0 の拡張仕様です。Acrobat、PDF.js、PDFium の既定の設定では開けません。SumatraPDF、MuPDF を基盤とするビューアー、Ghostscript では読み込めます。
 

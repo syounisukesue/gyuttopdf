@@ -1,7 +1,5 @@
 name: Feature request
 description: Propose a change or a new option.
-title: ""
-labels: []
 body:
   - type: markdown
     attributes:

@@ -21,7 +21,7 @@ pub(crate) enum Operand {
 }
 
 impl Operand {
-  fn value(&self) -> Option<i32> {
+  pub(crate) fn value(&self) -> Option<i32> {
     match self {
       Operand::Int(v) => Some(*v),
       Operand::Raw(b) => dict_number(b),
@@ -128,7 +128,7 @@ pub(crate) fn entry<'a>(entries: &'a [DictEntry], op: &[u8]) -> Option<&'a DictE
   entries.iter().find(|e| e.op == op)
 }
 
-fn entry_int(entries: &[DictEntry], op: &[u8]) -> Option<i32> {
+pub(crate) fn entry_int(entries: &[DictEntry], op: &[u8]) -> Option<i32> {
   entry(entries, op)?.operands.first()?.value()
 }
 
@@ -196,10 +196,92 @@ fn u16_at(data: &[u8], offset: usize) -> Res<u16> {
   Ok(u16::from_be_bytes([b[0], b[1]]))
 }
 
-/// charset を GID 順の CID 一覧にする。先頭は .notdef (CID 0)。
-fn parse_charset(data: &[u8], offset: usize, glyphs: usize) -> Res<Vec<u16>> {
+fn predefined_charset(id: usize, glyphs: usize) -> Res<Vec<u16>> {
+  let mut out = vec![0u16];
+  match id {
+    0 => {
+      // ISOAdobe: SID 1..=228
+      for sid in 1..=228u16 {
+        if out.len() >= glyphs {
+          break;
+        }
+        out.push(sid);
+      }
+    }
+    1 => {
+      // Expert charset の連続区間
+      let ranges: &[(u16, u16)] = &[
+        (1, 1),
+        (229, 239),
+        (13, 15),
+        (99, 99),
+        (240, 248),
+        (27, 28),
+        (249, 250),
+        (251, 265),
+        (109, 110),
+        (266, 378),
+      ];
+      for &(lo, hi) in ranges {
+        for sid in lo..=hi {
+          if out.len() >= glyphs {
+            break;
+          }
+          out.push(sid);
+        }
+      }
+    }
+    2 => {
+      // ExpertSubset charset
+      let ranges: &[(u16, u16)] = &[
+        (1, 1),
+        (231, 232),
+        (235, 238),
+        (13, 15),
+        (99, 99),
+        (239, 248),
+        (27, 28),
+        (249, 251),
+        (253, 255),
+        (258, 259),
+        (262, 264),
+        (266, 266),
+        (109, 110),
+        (267, 270),
+        (272, 272),
+        (300, 302),
+        (305, 305),
+        (314, 315),
+        (158, 158),
+        (155, 155),
+        (163, 163),
+        (320, 326),
+        (150, 150),
+        (164, 164),
+        (169, 169),
+        (327, 346),
+      ];
+      for &(lo, hi) in ranges {
+        for sid in lo..=hi {
+          if out.len() >= glyphs {
+            break;
+          }
+          out.push(sid);
+        }
+      }
+    }
+    _ => return Err("未知の定義済みcharset".into()),
+  }
+  if out.len() != glyphs {
+    return Err("定義済みcharsetのグリフ数が合わない".into());
+  }
+  Ok(out)
+}
+
+/// charset を GID 順の CID/SID 一覧にする。先頭は .notdef (0)。
+pub(crate) fn parse_charset(data: &[u8], offset: usize, glyphs: usize) -> Res<Vec<u16>> {
   if offset < 3 {
-    return Err("定義済みcharsetのCFFは対象外".into());
+    return predefined_charset(offset, glyphs);
   }
   let format = *data.get(offset).ok_or("charsetが範囲外")?;
   let mut cids = vec![0u16];

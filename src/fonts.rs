@@ -11,60 +11,6 @@ pub(crate) struct FontJob {
   pub(crate) used_cids: BTreeSet<u16>,
 }
 
-// Microsoft Print To PDF などは DescendantFonts と FontDescriptor を
-// 直接辞書で書く。後段は間接オブジェクト前提なので、ここで昇格させる。
-fn promote_direct_font_dicts(doc: &mut Document) {
-  let font_ids: Vec<ObjectId> = doc
-    .objects
-    .iter()
-    .filter(|(_, o)| {
-      dict_of(o).is_some_and(|d| get_name(doc, d, b"Subtype") == Some(b"Type0".as_slice()))
-    })
-    .map(|(id, _)| *id)
-    .collect();
-  for font_id in font_ids {
-    let direct = match doc.objects.get(&font_id).and_then(dict_of) {
-      Some(font) => match get(doc, font, b"DescendantFonts").and_then(|o| o.as_array().ok()) {
-        Some(arr) if arr.len() == 1 => match &arr[0] {
-          Object::Dictionary(d) => Some(d.clone()),
-          _ => None,
-        },
-        _ => None,
-      },
-      None => None,
-    };
-    if let Some(descendant) = direct {
-      let descendant_id = doc.add_object(Object::Dictionary(descendant));
-      if let Some(font) = doc.objects.get_mut(&font_id).and_then(dict_of_mut) {
-        font.set("DescendantFonts", vec![Object::Reference(descendant_id)]);
-      }
-    }
-  }
-  // FontDescriptor が直接辞書のフォント (子孫・単純フォント共通)
-  let holder_ids: Vec<ObjectId> = doc
-    .objects
-    .iter()
-    .filter(|(_, o)| {
-      dict_of(o).is_some_and(|d| matches!(d.get(b"FontDescriptor"), Ok(Object::Dictionary(_))))
-    })
-    .map(|(id, _)| *id)
-    .collect();
-  for holder_id in holder_ids {
-    let direct = match doc.objects.get(&holder_id).and_then(dict_of) {
-      Some(d) => match d.get(b"FontDescriptor") {
-        Ok(Object::Dictionary(desc)) => Some(desc.clone()),
-        _ => None,
-      },
-      None => None,
-    };
-    if let Some(descriptor) = direct {
-      let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
-      if let Some(d) = doc.objects.get_mut(&holder_id).and_then(dict_of_mut) {
-        d.set("FontDescriptor", Object::Reference(descriptor_id));
-      }
-    }
-  }
-}
 pub(crate) fn subset_fonts(
   doc: &mut Document,
   contexts: &[Context],
@@ -190,16 +136,29 @@ pub(crate) fn subset_fonts(
     }
     last_font = current;
   }
-  for (font_id, codes) in &form_fonts {
-    used_codes
-      .entry(*font_id)
-      .or_default()
-      .extend(codes.iter().copied());
-  }
+  let protected_form_fonts: HashSet<ObjectId> = if opts.subset_form_fonts {
+    for (font_id, codes) in &form_fonts {
+      used_codes
+        .entry(*font_id)
+        .or_default()
+        .extend(codes.iter().copied());
+    }
+    HashSet::new()
+  } else {
+    form_fonts.keys().copied().collect()
+  };
   if !form_fonts.is_empty() {
-    stats.notes.push(
-      "フォーム用フォントはASCII範囲と既存の入力値だけ残した (日本語入力は欠ける場合がある)".into(),
-    );
+    if opts.subset_form_fonts {
+      stats.notes.push(
+        "フォーム用フォントはASCII範囲と既存の入力値だけ残した (日本語入力は欠ける場合がある)"
+          .into(),
+      );
+    } else {
+      stats.notes.push(format!(
+        "記入フォーム用フォント{}件をサブセット化の対象から外した (--subset-form-fonts で対象に含められる)",
+        protected_form_fonts.len()
+      ));
+    }
   }
 
   // 単純フォントを Type0 へ変換する (文字列は2バイト化される)
@@ -208,8 +167,8 @@ pub(crate) fn subset_fonts(
       .notes
       .push("解析できないストリームがあるため単純フォント変換を見送った".into());
   } else {
-    stats.type1_converted = convert_type1_fonts(doc, &used_codes, stats);
-    convert_simple_fonts(doc, &mut ctx_ops, &used_codes, stats);
+    stats.type1_converted = convert_type1_fonts(doc, &used_codes, &protected_form_fonts, stats);
+    convert_simple_fonts(doc, &mut ctx_ops, &used_codes, &protected_form_fonts, stats);
   }
 
   // 使用CIDの収集。キーは Type0 フォント辞書のオブジェクトID。
@@ -272,6 +231,12 @@ pub(crate) fn subset_fonts(
     .collect();
 
   for fid in type0_ids {
+    if protected_form_fonts.contains(&fid) {
+      if let Some(file_id) = type0_font_file2(doc, fid) {
+        ineligible_files.insert(file_id);
+      }
+      continue;
+    }
     match font_job(doc, fid, used.get(&fid)) {
       Ok(Some(job)) => jobs.push(job),
       Ok(None) => {}
@@ -452,6 +417,15 @@ pub(crate) fn cid_to_gid(job: &FontJob, cid: u16) -> u16 {
     None => cid,
     Some(map) => map.get(cid as usize).copied().unwrap_or(0),
   }
+}
+
+fn type0_font_file2(doc: &Document, font_id: ObjectId) -> Option<ObjectId> {
+  let font = doc.objects.get(&font_id).and_then(dict_of)?;
+  let descendants = get(doc, font, b"DescendantFonts")?.as_array().ok()?;
+  let descendant_id = descendants.first()?.as_reference().ok()?;
+  let descendant = doc.objects.get(&descendant_id).and_then(dict_of)?;
+  let descriptor = get(doc, descendant, b"FontDescriptor").and_then(dict_of)?;
+  descriptor.get(b"FontFile2").ok()?.as_reference().ok()
 }
 
 /// Ok(Some(job)): 適格。Ok(None): 対象外で問題なし。

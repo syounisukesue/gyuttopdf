@@ -19,6 +19,7 @@ pub(crate) fn recompress_streams(
   keep_metadata_plain: bool,
 ) {
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+  let mut skipped_large = 0usize;
   for id in ids {
     let Some(stream) = doc
       .objects
@@ -40,8 +41,14 @@ pub(crate) fn recompress_streams(
     if !decodable(&filters) {
       continue; // DCT/JPX/JBIG2/CCITT はそのまま
     }
-    let Ok(plain) = stream.decompressed_content() else {
-      continue;
+    let plain = match decompress_stream_limited(&stream, MAX_STREAM_DECOMPRESSED_BYTES) {
+      Ok(v) => v,
+      Err(e) => {
+        if e.contains("上限") {
+          skipped_large += 1;
+        }
+        continue;
+      }
     };
     if plain.is_empty() {
       continue;
@@ -72,6 +79,11 @@ pub(crate) fn recompress_streams(
       s.set_plain_content(plain);
       stats.streams_recompressed += 1;
     }
+  }
+  if skipped_large > 0 {
+    stats.notes.push(format!(
+      "展開サイズ上限を超えるストリーム{skipped_large}件の再圧縮を見送った"
+    ));
   }
 }
 
@@ -182,73 +194,6 @@ pub(crate) fn parse_dict_int(dict: &[u8], key: &[u8]) -> Option<i64> {
   let rest = std::str::from_utf8(&dict[pos..]).ok()?.trim_start();
   let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
   digits.parse().ok()
-}
-
-/// 色設定演算子と矩形短縮の差を除いて、2つの演算子列が同じかどうか。
-pub(crate) fn operations_equivalent(a: &[Operation], b: &[Operation]) -> bool {
-  let ca = canonical_operations(a);
-  let cb = canonical_operations(b);
-  ca.len() == cb.len()
-    && ca.iter().zip(cb.iter()).all(|(x, y)| {
-      x.operator == y.operator
-        && x.operands.len() == y.operands.len()
-        && x
-          .operands
-          .iter()
-          .zip(y.operands.iter())
-          .all(|(p, q)| objects_equivalent(p, q))
-    })
-}
-
-pub(crate) fn canonical_operations(ops: &[Operation]) -> Vec<Operation> {
-  const COLOR_OPS: &[&str] = &[
-    "cs", "CS", "sc", "SC", "scn", "SCN", "g", "G", "rg", "RG", "k", "K",
-  ];
-  let mut out = Vec::new();
-  let mut i = 0;
-  while i < ops.len() {
-    if let Some(rect) = match_rectangle(&ops[i..]) {
-      out.push(rect);
-      i += 5;
-      continue;
-    }
-    let op = &ops[i];
-    i += 1;
-    if COLOR_OPS.contains(&op.operator.as_str()) {
-      continue;
-    }
-    out.push(round_operation(op.clone()));
-  }
-  out
-}
-
-pub(crate) fn objects_equivalent(a: &Object, b: &Object) -> bool {
-  match (a, b) {
-    (Object::Integer(x), Object::Integer(y)) => x == y,
-    (Object::Real(x), Object::Real(y)) => (x - y).abs() < 1e-4,
-    (Object::Integer(x), Object::Real(y)) | (Object::Real(y), Object::Integer(x)) => {
-      (*x as f64 - y).abs() < 1e-4
-    }
-    (Object::Name(x), Object::Name(y)) => x == y,
-    (Object::String(x, _), Object::String(y, _)) => x == y,
-    (Object::Boolean(x), Object::Boolean(y)) => x == y,
-    (Object::Null, Object::Null) => true,
-    (Object::Reference(x), Object::Reference(y)) => x == y,
-    (Object::Array(x), Object::Array(y)) => {
-      x.len() == y.len()
-        && x
-          .iter()
-          .zip(y.iter())
-          .all(|(p, q)| objects_equivalent(p, q))
-    }
-    (Object::Dictionary(x), Object::Dictionary(y)) => {
-      x.len() == y.len()
-        && x
-          .iter()
-          .all(|(k, v)| y.get(k).map(|w| objects_equivalent(v, w)).unwrap_or(false))
-    }
-    _ => false,
-  }
 }
 
 /// BrotliDecode 拡張 (EXTN-BROTLI-1) の DeveloperExtensions 宣言をカタログへ足す。
@@ -462,7 +407,7 @@ pub(crate) fn parse_content(doc: &Document, stream_id: ObjectId) -> Option<Vec<O
   if !decodable(&filter_names(stream)) {
     return None;
   }
-  let data = stream.decompressed_content().ok()?;
+  let data = decompress_stream_limited(stream, MAX_STREAM_DECOMPRESSED_BYTES).ok()?;
   Content::decode_strict(&data).ok().map(|c| c.operations)
 }
 

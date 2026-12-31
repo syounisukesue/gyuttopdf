@@ -166,9 +166,7 @@ pub(crate) fn walk_content(
         };
         match get_name(doc, &stream.dict, b"Subtype") {
           Some(b"Image") => {
-            // 単位正方形の画像が CTM で写る先の辺の長さ
-            let w_pt = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
-            let h_pt = (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt();
+            let (w_pt, h_pt) = ctm_image_span(ctm);
             let e = sizes.entry(target_id).or_insert((0.0, 0.0));
             e.0 = e.0.max(w_pt);
             e.1 = e.1.max(h_pt);
@@ -195,4 +193,31 @@ pub(crate) fn walk_content(
     }
   }
   stack.pop();
+}
+
+/// 単位正方形の画像が CTM で写る先の表示サイズ(pt)。
+/// 直交時は各辺の長さをそのまま保ち、スキューがある場合のみ非直交角に応じた最大伸長係数を掛ける。
+pub(crate) fn ctm_image_span(ctm: Matrix) -> (f64, f64) {
+  let (a, b, c, d) = (ctm[0], ctm[1], ctm[2], ctm[3]);
+  let lx = (a * a + b * b).sqrt();
+  let ly = (c * c + d * d).sqrt();
+  if lx == 0.0 || ly == 0.0 {
+    return (lx, ly);
+  }
+  let cos_theta = ((a * c + b * d).abs() / (lx * ly)).min(1.0);
+  let skew = (1.0 + cos_theta).sqrt();
+  (lx * skew, ly * skew)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn orthogonal_keeps_aspect_and_skew_inflates_safely() {
+    let (w, h) = ctm_image_span([400.0, 0.0, 0.0, 100.0, 0.0, 0.0]);
+    assert!((w - 400.0).abs() < 1e-9 && (h - 100.0).abs() < 1e-9);
+    let (sw, sh) = ctm_image_span([100.0, 0.0, 100.0, 100.0, 0.0, 0.0]);
+    assert!(sw > 130.0 && sh > 180.0);
+  }
 }

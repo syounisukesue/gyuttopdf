@@ -19,10 +19,12 @@ pub(crate) struct CtxOps {
 }
 
 pub(crate) enum SimpleEncoding {
-  /// コード→Unicode表 (WinAnsi / MacRoman)
+  /// コード→Unicode表 (WinAnsi / MacRoman / PDFDoc)
   Table(fn(u8) -> Option<u32>),
   /// StandardEncoding (グリフ名)
   Standard,
+  /// MacExpertEncoding (グリフ名)
+  MacExpert,
   /// Differences (基底 + 上書き)。基底が None なら上書き以外は不明。
   Differences(Option<Box<SimpleEncoding>>, HashMap<u8, Vec<u8>>),
   /// Encoding なし (シンボリックフォント)
@@ -39,15 +41,19 @@ pub(crate) fn simple_encoding(doc: &Document, font: &Dictionary) -> Option<Simpl
     return match name {
       b"WinAnsiEncoding" => Some(SimpleEncoding::Table(glyph_names::win_ansi)),
       b"MacRomanEncoding" => Some(SimpleEncoding::Table(glyph_names::mac_roman)),
+      b"PDFDocEncoding" => Some(SimpleEncoding::Table(glyph_names::pdf_doc)),
       b"StandardEncoding" => Some(SimpleEncoding::Standard),
-      _ => None, // MacExpertEncoding / PDFDocEncoding は対象外
+      b"MacExpertEncoding" => Some(SimpleEncoding::MacExpert),
+      _ => None,
     };
   }
   let dict = dict_of(resolved)?;
   let base = match get_name(doc, dict, b"BaseEncoding") {
     Some(b"WinAnsiEncoding") => Some(Box::new(SimpleEncoding::Table(glyph_names::win_ansi))),
     Some(b"MacRomanEncoding") => Some(Box::new(SimpleEncoding::Table(glyph_names::mac_roman))),
+    Some(b"PDFDocEncoding") => Some(Box::new(SimpleEncoding::Table(glyph_names::pdf_doc))),
     Some(b"StandardEncoding") => Some(Box::new(SimpleEncoding::Standard)),
+    Some(b"MacExpertEncoding") => Some(Box::new(SimpleEncoding::MacExpert)),
     Some(_) => return None,
     None => None,
   };
@@ -93,6 +99,13 @@ pub(crate) fn resolve_code(
     }
     SimpleEncoding::Standard => {
       let name = glyph_names::standard_name(code);
+      if name == ".notdef" {
+        return None;
+      }
+      resolve_glyph_name(ttf, name.as_bytes())
+    }
+    SimpleEncoding::MacExpert => {
+      let name = glyph_names::mac_expert_name(code);
       if name == ".notdef" {
         return None;
       }
@@ -176,6 +189,7 @@ pub(crate) fn convert_simple_fonts(
   doc: &mut Document,
   ctx_ops: &mut [CtxOps],
   used_codes: &HashMap<ObjectId, BTreeSet<u8>>,
+  protected_fonts: &HashSet<ObjectId>,
   stats: &mut Stats,
 ) -> HashSet<ObjectId> {
   // 同じストリームが複数の資源辞書で使われ、フォント名の解決先が
@@ -201,7 +215,7 @@ pub(crate) fn convert_simple_fonts(
 
   let mut converted: HashSet<ObjectId> = HashSet::new();
   for (font_id, codes) in used_codes {
-    if codes.is_empty() {
+    if codes.is_empty() || protected_fonts.contains(font_id) {
       continue;
     }
     match convert_one_simple_font(doc, *font_id, codes) {

@@ -311,28 +311,33 @@ fn name_for_unicode(t1: &Type1Font, uni: u32) -> Option<String> {
 }
 fn code_to_name(doc: &Document, font: &Dictionary, t1: &Type1Font, code: u8) -> Res<String> {
   let unknown = || format!("コード {code} のグリフ名が不明");
-  let builtin = |code: u8| match &t1.encoding {
+  let builtin = || match &t1.encoding {
     Some(names) => names.get(&code).cloned(),
     None => Some(crate::glyph_names::standard_name(code).to_string()),
   };
-  let by_table = |f: fn(u8) -> Option<u32>| f(code).and_then(|uni| name_for_unicode(t1, uni));
+  let resolve_base = |enc: &SimpleEncoding| -> Res<String> {
+    match enc {
+      SimpleEncoding::Symbolic => builtin().ok_or_else(unknown),
+      SimpleEncoding::Standard => Ok(crate::glyph_names::standard_name(code).to_string()),
+      SimpleEncoding::MacExpert => Ok(crate::glyph_names::mac_expert_name(code).to_string()),
+      SimpleEncoding::Table(f) => f(code)
+        .and_then(|uni| name_for_unicode(t1, uni))
+        .ok_or_else(unknown),
+      SimpleEncoding::Differences(..) => Err("対応していない BaseEncoding".into()),
+    }
+  };
   let enc = simple_encoding(doc, font).ok_or("対応していない Encoding")?;
   match &enc {
-    SimpleEncoding::Symbolic => builtin(code).ok_or_else(unknown),
-    SimpleEncoding::Standard => Ok(crate::glyph_names::standard_name(code).to_string()),
-    SimpleEncoding::Table(f) => by_table(*f).ok_or_else(unknown),
     SimpleEncoding::Differences(base, diffs) => {
       if let Some(name) = diffs.get(&code) {
         return Ok(String::from_utf8_lossy(name).into_owned());
       }
       match base.as_deref() {
-        // BaseEncoding がなければ内蔵符号化が基底になる
-        None => builtin(code).ok_or_else(unknown),
-        Some(SimpleEncoding::Standard) => Ok(crate::glyph_names::standard_name(code).to_string()),
-        Some(SimpleEncoding::Table(f)) => by_table(*f).ok_or_else(unknown),
-        Some(_) => Err("対応していない BaseEncoding".into()),
+        None => builtin().ok_or_else(unknown),
+        Some(b) => resolve_base(b),
       }
     }
+    other => resolve_base(other),
   }
 }
 fn convert_group(
@@ -433,36 +438,34 @@ fn convert_group(
 pub(crate) fn convert_type1_fonts(
   doc: &mut Document,
   used_codes: &HashMap<ObjectId, BTreeSet<u8>>,
+  protected_fonts: &HashSet<ObjectId>,
   stats: &mut Stats,
 ) -> usize {
   let mut groups: BTreeMap<ObjectId, Vec<Type1Target>> = BTreeMap::new();
+  let (mut excluded_files, mut excluded_descs) = (HashSet::new(), HashSet::new());
   for font_id in doc.objects.keys().copied().collect::<Vec<_>>() {
-    let Some(font) = doc.objects.get(&font_id).and_then(dict_of) else {
+    let Some((fontfile_id, descriptor_id, font)) = (|| {
+      let font = doc.objects.get(&font_id).and_then(dict_of)?;
+      let desc_obj = font
+        .get(b"FontDescriptor")
+        .ok()
+        .filter(|_| get_name(doc, font, b"Subtype") == Some(b"Type1".as_slice()))?;
+      let desc = deref(doc, desc_obj)
+        .and_then(|(_, o)| dict_of(o))
+        .filter(|d| !d.has(b"FontFile3") && !d.has(b"FontFile2"))?;
+      let fid = desc.get(b"FontFile").ok()?.as_reference().ok()?;
+      Some((fid, desc_obj.as_reference().ok(), font))
+    })() else {
       continue;
     };
-    if get_name(doc, font, b"Subtype") != Some(b"Type1".as_slice()) {
+    if protected_fonts.contains(&font_id) {
+      excluded_files.insert(fontfile_id);
+      excluded_descs.extend(descriptor_id);
       continue;
     }
     if !used_codes.get(&font_id).is_some_and(|c| !c.is_empty()) {
       continue;
     }
-    let Some(desc_obj) = font.get(b"FontDescriptor").ok() else {
-      continue;
-    };
-    let descriptor_id = desc_obj.as_reference().ok();
-    let Some(desc) = deref(doc, desc_obj).and_then(|(_, o)| dict_of(o)) else {
-      continue;
-    };
-    if desc.has(b"FontFile3") || desc.has(b"FontFile2") {
-      continue;
-    }
-    let Some(fontfile_id) = desc
-      .get(b"FontFile")
-      .ok()
-      .and_then(|o| o.as_reference().ok())
-    else {
-      continue;
-    };
     let base_font = get_name(doc, font, b"BaseFont")
       .map_or_else(String::new, |n| String::from_utf8_lossy(n).into_owned());
     groups
@@ -470,19 +473,27 @@ pub(crate) fn convert_type1_fonts(
       .or_default()
       .push(Type1Target(font_id, descriptor_id, base_font));
   }
-  let mut converted = 0;
-  for (fontfile_id, targets) in &groups {
-    match convert_group(doc, *fontfile_id, targets, used_codes, stats) {
-      Ok(n) => {
-        converted += n;
-      }
-      Err(reason) => stats.notes.push(format!(
-        "Type1→CFF変換を見送った ({}): {reason}",
-        targets[0].2
-      )),
-    }
-  }
-  converted
+  groups.retain(|fid, targets| {
+    !excluded_files.contains(fid)
+      && targets
+        .iter()
+        .all(|t| t.1.is_none_or(|did| !excluded_descs.contains(&did)))
+  });
+  groups
+    .iter()
+    .filter_map(
+      |(fid, targets)| match convert_group(doc, *fid, targets, used_codes, stats) {
+        Ok(n) => Some(n),
+        Err(reason) => {
+          stats.notes.push(format!(
+            "Type1→CFF変換を見送った ({}): {reason}",
+            targets[0].2
+          ));
+          None
+        }
+      },
+    )
+    .sum()
 }
 #[cfg(test)]
 mod tests {

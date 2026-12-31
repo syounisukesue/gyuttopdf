@@ -49,6 +49,7 @@ fn color_flag(color: Option<ColorTarget>) -> Option<&'static str> {
     Some(ColorTarget::Gray) => Some("--gray"),
     Some(ColorTarget::Rgb) => Some("--rgb"),
     Some(ColorTarget::Cmyk) => Some("--cmyk"),
+    Some(ColorTarget::Mono) => Some("--mono"),
     None => None,
   }
 }
@@ -57,6 +58,22 @@ fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
   args.push("--allow-larger".into());
   if let Some(flag) = color_flag(opts.color) {
     args.push(flag.into());
+  }
+  if opts.color == Some(ColorTarget::Mono) {
+    if (opts.mono_threshold - 0.5).abs() > 1e-9 {
+      args.push("--mono-threshold".into());
+      args.push(opts.mono_threshold.to_string().into());
+    }
+    if opts.mono_dither {
+      args.push("--mono-dither".into());
+    }
+  }
+  if opts.subset_form_fonts {
+    args.push("--subset-form-fonts".into());
+  }
+  if let Some(pw) = &opts.password {
+    args.push("--password".into());
+    args.push(pw.into());
   }
   if opts.force {
     args.push("--force".into());
@@ -155,7 +172,11 @@ pub(crate) fn run_best(
         &strong_out,
       )
     });
-    let c = scope.spawn(|| run_child(&exe, &gs_args(&opts.input, &gs_out), &gs_out));
+    let c = scope.spawn(|| {
+      (opts.color != Some(ColorTarget::Mono))
+        .then(|| run_child(&exe, &gs_args(&opts.input, &gs_out), &gs_out))
+        .flatten()
+    });
     (
       a.join().unwrap_or(None),
       b.join().unwrap_or(None),

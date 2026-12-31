@@ -1,6 +1,6 @@
 [package]
 name = "gyuttopdf"
-version = "0.6.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT"
 description = "PDF compression CLI: font subsetting, image re-encoding, content stream shortening, metadata removal"
@@ -12,6 +12,8 @@ brotli = "9.1.6"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 lopdf = "0.48.0"
 subsetter = "0.2.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
 
 [profile.release]
 strip = true

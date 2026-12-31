@@ -1,5 +1,7 @@
 // --analyze: 書き換えずに構造を読み、容量内訳と推奨手段を出す。
-// 推奨は実測で較正した目安であり、最終的な削減量は保証しない。
+// --json 指定時は同じ項目を機械可読なJSONで標準出力へ出す。
+use crate::analyze_metrics::collect_detailed_metrics;
+use crate::analyze_print::{AnalyzeReport, StreamBreakdown};
 use crate::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +92,6 @@ fn content_ids(doc: &Document) -> HashSet<ObjectId> {
   ids
 }
 
-// StructTreeRoot から到達できる構造要素数。共有先を二重に数えないよう訪問済み集合で閉じる。
 fn structure_count(doc: &Document) -> (bool, usize) {
   let Some(root) = doc
     .catalog()
@@ -120,7 +121,6 @@ fn structure_count(doc: &Document) -> (bool, usize) {
   (true, count)
 }
 
-// TrueType / TTC シグネチャを確認してからヒンティングテーブル有無を調べる。
 fn has_truetype_hinting(plain: &[u8]) -> bool {
   let base = match plain.get(0..4) {
     Some(b"\x00\x01\x00\x00" | b"true") => 0usize,
@@ -203,16 +203,15 @@ fn collect(doc: &Document, total: usize) -> Profile {
     } else if subtype == Some(b"Image".as_slice()) {
       p.image_bytes += len;
       p.images += 1;
-      if let Object::Stream(s) = obj {
-        let fs = filter_names(s);
-        if fs.iter().any(|f| {
+      if let Object::Stream(s) = obj
+        && filter_names(s).iter().any(|f| {
           matches!(
             f.as_slice(),
             b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
           )
-        }) {
-          p.unsupported_images += 1;
-        }
+        })
+      {
+        p.unsupported_images += 1;
       }
       if let (Some(&(w_pt, h_pt)), Some(w), Some(h)) = (
         display_sizes.get(id),
@@ -223,8 +222,8 @@ fn collect(doc: &Document, total: usize) -> Profile {
         && w > 0
         && h > 0
       {
-        let dpi = (w as f64 * 72.0 / w_pt).max(h as f64 * 72.0 / h_pt);
-        p.image_dpis.push(dpi);
+        p.image_dpis
+          .push((w as f64 * 72.0 / w_pt).max(h as f64 * 72.0 / h_pt));
       }
     } else if get_name(doc, d, b"Type") == Some(b"Metadata".as_slice()) {
       p.metadata_bytes += len;
@@ -240,7 +239,6 @@ fn collect(doc: &Document, total: usize) -> Profile {
     p.has_acroform = catalog.has(b"AcroForm");
     p.has_layers = catalog.has(b"OCProperties");
   }
-  // 重複ストリームと無圧縮ストリーム、透明度グループ、添付容量。
   let mut seen_streams: HashMap<(Vec<Vec<u8>>, u64), usize> = HashMap::new();
   for obj in doc.objects.values() {
     let Object::Stream(stream) = obj else {
@@ -250,8 +248,13 @@ fn collect(doc: &Document, total: usize) -> Profile {
       use std::hash::{Hash, Hasher};
       let mut hasher = std::collections::hash_map::DefaultHasher::new();
       stream.content.hash(&mut hasher);
-      let key = (filter_names(stream), hasher.finish());
-      if seen_streams.insert(key, stream.content.len()).is_some() {
+      if seen_streams
+        .insert(
+          (filter_names(stream), hasher.finish()),
+          stream.content.len(),
+        )
+        .is_some()
+      {
         p.duplicate_bytes += stream.content.len();
       }
     }
@@ -269,7 +272,7 @@ fn collect(doc: &Document, total: usize) -> Profile {
   }
   for id in &font_file_ids {
     if let Some(Object::Stream(stream)) = doc.objects.get(id)
-      && let Ok(plain) = stream.decompressed_content()
+      && let Ok(plain) = decompress_stream_limited(stream, MAX_STREAM_DECOMPRESSED_BYTES)
       && has_truetype_hinting(&plain)
     {
       p.hinting_fonts += 1;
@@ -279,7 +282,7 @@ fn collect(doc: &Document, total: usize) -> Profile {
   p
 }
 
-fn pct(part: usize, total: usize) -> f64 {
+pub(crate) fn pct(part: usize, total: usize) -> f64 {
   if total == 0 {
     0.0
   } else {
@@ -333,53 +336,15 @@ pub(crate) fn predict(doc: &Document, total: usize) -> PredictedBest {
   predict_from_profile(&p).0
 }
 
-pub(crate) fn analyze(
+fn build_report(
   doc: &Document,
   input: &std::path::Path,
   total: usize,
   version: &str,
   claims: &[String],
-) {
+) -> AnalyzeReport {
   let p = collect(doc, total);
-  let ver_label = if version.is_empty() { "?" } else { version };
-  println!(
-    "{}: {} bytes、PDF {}、{}ページ、オブジェクト{}件",
-    input.display(),
-    p.total,
-    ver_label,
-    p.pages,
-    p.objects
-  );
-  println!("容量内訳 (ストリーム圧縮後の実バイト数):");
-  for (label, bytes) in [
-    ("フォントファイル", p.font_bytes),
-    ("画像", p.image_bytes),
-    ("ページコンテンツ", p.content_bytes),
-    ("Form XObject", p.form_bytes),
-    ("メタデータ", p.metadata_bytes),
-    ("その他ストリーム", p.other_bytes),
-  ] {
-    if bytes > 0 {
-      println!("  {label}: {bytes} bytes ({:.1}%)", pct(bytes, p.total));
-    }
-  }
-  let streams = stream_total(&p);
-  println!(
-    "  辞書・xref等の非ストリーム分: 約{} bytes ({:.1}%)",
-    p.total.saturating_sub(streams),
-    pct(p.total.saturating_sub(streams), p.total)
-  );
-  println!(
-    "フォント{}件 (埋め込みファイル{}件、サブセット接頭辞あり{}件)、画像{}件 (対象外フィルタ{}件)",
-    p.fonts, p.font_files, p.subset_fonts, p.images, p.unsupported_images
-  );
-  if let Some(dpi) = median(&p.image_dpis) {
-    println!(
-      "画像の実効解像度: 中央値{:.0}dpi、最大{:.0}dpi",
-      dpi,
-      p.image_dpis.last().copied().unwrap_or(0.0)
-    );
-  }
+  let detailed = collect_detailed_metrics(doc);
   let mut constraints = Vec::new();
   for (flag, label) in [
     (p.has_signature, "署名あり"),
@@ -401,114 +366,137 @@ pub(crate) fn analyze(
   if !claims.is_empty() {
     constraints.push(format!("適合宣言あり ({})", claims.join("/")));
   }
-  if !constraints.is_empty() {
-    println!("制約・付随情報: {}", constraints.join("、"));
-  }
-  if p.hinting_fonts > 0
-    || p.duplicate_bytes > 0
-    || p.uncompressed_bytes > 0
-    || p.embedded_bytes > 0
-  {
-    println!(
-      "追加の材料: ヒンティングありフォント{}件、重複ストリーム約{} bytes、無圧縮ストリーム約{} bytes、添付約{} bytes",
-      p.hinting_fonts, p.duplicate_bytes, p.uncompressed_bytes, p.embedded_bytes
-    );
-  }
-
-  println!("診断と推奨:");
-  if p.has_signature {
-    println!("  署名付きのため、圧縮すると署名が無効になる。処理しないか --force を明示する。");
-    return;
-  }
-  let mut reasons: Vec<String> = Vec::new();
+  let mut reasons = Vec::new();
   let mut preset = "standard";
-  if pct(p.font_bytes, p.total) >= 30.0 {
-    reasons.push(format!(
-      "フォントが{:.0}%を占めるため、サブセット化が最も効く",
-      pct(p.font_bytes, p.total)
-    ));
-  }
-  if p.has_structure && p.structure_objects >= 100 {
-    reasons.push(format!(
-      "構造ツリー要素が{}件ある。読み上げが不要なら strong で落とすと効く場合がある",
-      p.structure_objects
-    ));
-  }
-  if pct(p.image_bytes, p.total) >= 30.0 {
-    match median(&p.image_dpis) {
-      Some(dpi) if dpi > 200.0 => reasons.push(format!(
-        "画像が{:.0}%で実効解像度の中央値が{:.0}dpiあるため、縮小と再エンコードが効く",
-        pct(p.image_bytes, p.total),
-        dpi
-      )),
-      Some(dpi) => reasons.push(format!(
-        "画像が{:.0}%だが実効解像度の中央値は{:.0}dpiで、再圧縮の余地は小さい",
-        pct(p.image_bytes, p.total),
-        dpi
-      )),
-      None => {}
+  if p.has_signature {
+    reasons
+      .push("署名付きのため、圧縮すると署名が無効になる。処理しないか --force を明示する。".into());
+  } else {
+    if pct(p.font_bytes, p.total) >= 30.0 {
+      reasons.push(format!(
+        "フォントが{:.0}%を占めるため、サブセット化が最も効く",
+        pct(p.font_bytes, p.total)
+      ));
+    }
+    if p.has_structure && p.structure_objects >= 100 {
+      reasons.push(format!(
+        "構造ツリー要素が{}件ある。読み上げが不要なら strong で落とすと効く場合がある",
+        p.structure_objects
+      ));
+    }
+    if pct(p.image_bytes, p.total) >= 30.0 {
+      match median(&p.image_dpis) {
+        Some(dpi) if dpi > 200.0 => reasons.push(format!(
+          "画像が{:.0}%で実効解像度の中央値が{:.0}dpiあるため、縮小と再エンコードが効く",
+          pct(p.image_bytes, p.total),
+          dpi
+        )),
+        Some(dpi) => reasons.push(format!(
+          "画像が{:.0}%だが実効解像度の中央値は{:.0}dpiで、再圧縮の余地は小さい",
+          pct(p.image_bytes, p.total),
+          dpi
+        )),
+        None => {}
+      }
+    }
+    if p.type1_fonts >= 5 || pct(p.form_bytes, p.total) >= 10.0 {
+      reasons.push(format!(
+        "Type1フォント{}件、Form XObject {:.0}%の形で、gs再蒸留 (--via-gs) でもっと圧縮できる可能性がある。実測で決めるなら --best",
+        p.type1_fonts,
+        pct(p.form_bytes, p.total)
+      ));
+    }
+    if !claims.is_empty() {
+      preset = "archive";
+      reasons.push("サブセット適合宣言があるため、archive で宣言とメタデータを保つ".into());
+    }
+    if p.hinting_fonts > 0 && pct(p.font_bytes, p.total) >= 20.0 {
+      reasons.push(format!(
+        "ヒンティングありフォントが{}件ある。--strip-hinting や strong でさらに縮む場合がある",
+        p.hinting_fonts
+      ));
+    }
+    if pct(p.duplicate_bytes, p.total) >= 5.0 {
+      reasons.push(format!(
+        "重複ストリームが約{:.0}%あり、同一オブジェクト統合が効く",
+        pct(p.duplicate_bytes, p.total)
+      ));
+    }
+    if pct(p.uncompressed_bytes, p.total) >= 5.0 {
+      reasons.push(format!(
+        "無圧縮ストリームが約{:.0}%あり、再圧縮が効く",
+        pct(p.uncompressed_bytes, p.total)
+      ));
+    }
+    if reasons.is_empty() {
+      reasons.push("支配的な容量要因が見当たらず、既に最適化されている可能性がある".into());
     }
   }
-  if p.type1_fonts >= 5 || pct(p.form_bytes, p.total) >= 10.0 {
-    reasons.push(format!(
-      "Type1フォント{}件、Form XObject {:.0}%の形で、gs再蒸留 (--via-gs) でもっと圧縮できる可能性がある。実測で決めるなら --best",
-      p.type1_fonts,
-      pct(p.form_bytes, p.total)
-    ));
-  }
-  if !claims.is_empty() {
-    preset = "archive";
-    reasons.push("サブセット適合宣言があるため、archive で宣言とメタデータを保つ".into());
-  }
-  if p.hinting_fonts > 0 && pct(p.font_bytes, p.total) >= 20.0 {
-    reasons.push(format!(
-      "ヒンティングありフォントが{}件ある。--strip-hinting や strong でさらに縮む場合がある",
-      p.hinting_fonts
-    ));
-  }
-  if pct(p.duplicate_bytes, p.total) >= 5.0 {
-    reasons.push(format!(
-      "重複ストリームが約{:.0}%あり、同一オブジェクト統合が効く",
-      pct(p.duplicate_bytes, p.total)
-    ));
-  }
-  if pct(p.uncompressed_bytes, p.total) >= 5.0 {
-    reasons.push(format!(
-      "無圧縮ストリームが約{:.0}%あり、再圧縮が効く",
-      pct(p.uncompressed_bytes, p.total)
-    ));
-  }
-  if reasons.is_empty() {
-    reasons.push("支配的な容量要因が見当たらず、既に最適化されている可能性がある".into());
-  }
-  for reason in &reasons {
-    println!("  {reason}");
-  }
-  println!(
-    "  構造・注釈保持の推奨: gyuttopdf --preset {preset} {}",
-    input.display()
-  );
   let (predicted, basis) = predict_from_profile(&p);
-  println!(
-    "  サイズ最小の予測: gyuttopdf {} ({basis})",
-    predicted.label()
-  );
-  if !claims.is_empty() {
-    println!(
-      "  ※ --best / strong / --via-gs は適合宣言や構造ツリーを落とすため、適合維持なら --preset archive を使う。"
-    );
-  } else {
-    println!("  予測は目安であり、実測で最小を採用するなら --best で試行する。");
+  let nonstream = p.total.saturating_sub(stream_total(&p));
+  AnalyzeReport {
+    input: input.display().to_string(),
+    total_bytes: p.total,
+    pdf_version: if version.is_empty() {
+      "?".into()
+    } else {
+      version.into()
+    },
+    pages: p.pages,
+    objects: p.objects,
+    claims: claims.to_vec(),
+    streams: StreamBreakdown {
+      font_bytes: p.font_bytes,
+      image_bytes: p.image_bytes,
+      content_bytes: p.content_bytes,
+      form_bytes: p.form_bytes,
+      metadata_bytes: p.metadata_bytes,
+      other_bytes: p.other_bytes,
+      nonstream_bytes: nonstream,
+      by_filter: detailed.filter_bytes,
+    },
+    skipped_reasons: detailed.skipped_reasons,
+    redundant_state: detailed.redundant_state,
+    fonts_total: p.fonts,
+    font_files: p.font_files,
+    subset_fonts: p.subset_fonts,
+    type1_fonts: p.type1_fonts,
+    hinting_fonts: p.hinting_fonts,
+    font_details: detailed.font_details,
+    images_total: p.images,
+    unsupported_images: p.unsupported_images,
+    image_dpi_median: median(&p.image_dpis),
+    image_dpi_max: p.image_dpis.last().copied(),
+    image_metrics: detailed.image_metrics,
+    duplicate_stream_bytes: p.duplicate_bytes,
+    uncompressed_stream_bytes: p.uncompressed_bytes,
+    embedded_bytes: p.embedded_bytes,
+    constraints,
+    recommended_preserve: format!("--preset {preset}"),
+    predicted_smallest: predicted.label().into(),
+    predicted_basis: basis.into(),
+    reasons,
   }
 }
 
+pub(crate) fn analyze(
+  doc: &Document,
+  input: &std::path::Path,
+  total: usize,
+  version: &str,
+  claims: &[String],
+  as_json: bool,
+) {
+  let r = build_report(doc, input, total, version, claims);
+  crate::analyze_print::print_report(&r, as_json);
+}
 #[cfg(test)]
 mod tests {
   use super::*;
   use lopdf::dictionary;
 
   #[test]
-  fn analyze_helpers_and_predict() {
+  fn analyze_helpers_predict_and_json_report() {
     assert_eq!(median(&[]), None);
     assert_eq!(median(&[150.0]), Some(150.0));
     assert_eq!(median(&[100.0, 200.0]), Some(150.0));
@@ -517,11 +505,29 @@ mod tests {
     ttf.extend_from_slice(b"fpgm");
     ttf.extend_from_slice(&[0; 12]);
     assert!(has_truetype_hinting(&ttf));
+
     let mut doc = Document::with_version("1.7");
-    let pages_id = doc
-      .add_object(dictionary! { "Type" => "Pages", "Kids" => Vec::<Object>::new(), "Count" => 0 });
+    let content_id = doc.add_object(Stream::new(
+      Dictionary::new(),
+      b"q Q 1 0 0 1 0 0 cm 0 0 0 rg 0 0 0 rg".to_vec(),
+    ));
+    let page_id = doc.add_object(dictionary! {
+      "Type" => "Page",
+      "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+      "Contents" => content_id,
+    });
+    let pages_id = doc.add_object(dictionary! {
+      "Type" => "Pages",
+      "Kids" => vec![Object::Reference(page_id)],
+      "Count" => 1,
+    });
     let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     doc.trailer.set("Root", Object::Reference(catalog_id));
     assert_eq!(predict(&doc, 1024), PredictedBest::StrongThenGs);
+
+    let report = build_report(&doc, std::path::Path::new("sample.pdf"), 1024, "1.7", &[]);
+    assert!(report.redundant_state.ops >= 4);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"skipped_reasons\"") && json.contains("\"image_metrics\""));
   }
 }

@@ -1,5 +1,59 @@
 use crate::*;
 
+// Microsoft Print To PDF などは DescendantFonts と FontDescriptor を
+// 直接辞書で書く。後段は間接オブジェクト前提なので、ここで昇格させる。
+pub(crate) fn promote_direct_font_dicts(doc: &mut Document) {
+  let font_ids: Vec<ObjectId> = doc
+    .objects
+    .iter()
+    .filter(|(_, o)| {
+      dict_of(o).is_some_and(|d| get_name(doc, d, b"Subtype") == Some(b"Type0".as_slice()))
+    })
+    .map(|(id, _)| *id)
+    .collect();
+  for font_id in font_ids {
+    let direct = match doc.objects.get(&font_id).and_then(dict_of) {
+      Some(font) => match get(doc, font, b"DescendantFonts").and_then(|o| o.as_array().ok()) {
+        Some(arr) if arr.len() == 1 => match &arr[0] {
+          Object::Dictionary(d) => Some(d.clone()),
+          _ => None,
+        },
+        _ => None,
+      },
+      None => None,
+    };
+    if let Some(descendant) = direct {
+      let descendant_id = doc.add_object(Object::Dictionary(descendant));
+      if let Some(font) = doc.objects.get_mut(&font_id).and_then(dict_of_mut) {
+        font.set("DescendantFonts", vec![Object::Reference(descendant_id)]);
+      }
+    }
+  }
+  let holder_ids: Vec<ObjectId> = doc
+    .objects
+    .iter()
+    .filter(|(_, o)| {
+      dict_of(o).is_some_and(|d| matches!(d.get(b"FontDescriptor"), Ok(Object::Dictionary(_))))
+    })
+    .map(|(id, _)| *id)
+    .collect();
+  for holder_id in holder_ids {
+    let direct = match doc.objects.get(&holder_id).and_then(dict_of) {
+      Some(d) => match d.get(b"FontDescriptor") {
+        Ok(Object::Dictionary(desc)) => Some(desc.clone()),
+        _ => None,
+      },
+      None => None,
+    };
+    if let Some(descriptor) = direct {
+      let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
+      if let Some(d) = doc.objects.get_mut(&holder_id).and_then(dict_of_mut) {
+        d.set("FontDescriptor", Object::Reference(descriptor_id));
+      }
+    }
+  }
+}
+
 /// AcroForm / 注釈の DA が使うフォントと、残すべきコードを集める。
 /// DA のフォントには ASCII 印字可能範囲を、フィールド値の文字も残す。
 pub(crate) fn collect_form_fonts(
@@ -35,7 +89,9 @@ pub(crate) fn collect_form_fonts(
     None
   };
 
+  let mut all_dr_fonts = dr_fonts;
   let mut da_strings: Vec<Vec<u8>> = Vec::new();
+  let mut field_values: Vec<Vec<u8>> = Vec::new();
   if let Some(a) = acroform
     && let Some(da) = get(doc, a, b"DA").and_then(|o| o.as_str().ok())
   {
@@ -43,27 +99,37 @@ pub(crate) fn collect_form_fonts(
   }
   for obj in doc.objects.values() {
     let Some(d) = dict_of(obj) else { continue };
-    let is_annot = get_name(doc, d, b"Type") == Some(b"Annot".as_slice());
+    let is_annot = get_name(doc, d, b"Type") == Some(b"Annot".as_slice())
+      || get_name(doc, d, b"Subtype") == Some(b"Widget".as_slice());
     let is_field = d.has(b"FT");
-    if (is_annot || is_field)
-      && let Some(da) = get(doc, d, b"DA").and_then(|o| o.as_str().ok())
-    {
-      da_strings.push(da.to_vec());
-    }
-    // フィールドの既存値の文字も残す (フォントは DA 側で決まるため、
-    // ここでは全フォームフォントへ足す)
-    if is_field && let Some(value) = get(doc, d, b"V").and_then(|o| o.as_str().ok()) {
-      for codes in result.values_mut() {
-        codes.extend(value.iter().copied());
+    if is_annot || is_field {
+      if let Some(dr) = get(doc, d, b"DR").and_then(dict_of) {
+        for (name, v) in resource_map(doc, Some(dr), b"Font") {
+          if let Ok(id) = v.as_reference() {
+            all_dr_fonts.entry(name).or_insert(id);
+          }
+        }
       }
+      if let Some(da) = get(doc, d, b"DA").and_then(|o| o.as_str().ok()) {
+        da_strings.push(da.to_vec());
+      }
+    }
+    if is_field && let Some(value) = get(doc, d, b"V").and_then(|o| o.as_str().ok()) {
+      field_values.push(value.to_vec());
     }
   }
   for da in &da_strings {
     let Some(name) = da_font(da) else { continue };
-    let Some(&font_id) = dr_fonts.get(&name) else {
+    let Some(&font_id) = all_dr_fonts.get(&name) else {
       return Err("フォームのDAが参照するフォントを特定できないためサブセット化を見送った".into());
     };
     result.entry(font_id).or_default().extend(0x20u8..=0x7E);
+  }
+  // DA フォントが確定した後に既存入力値のバイト列を全フォームフォントへ足す
+  for value in &field_values {
+    for codes in result.values_mut() {
+      codes.extend(value.iter().copied());
+    }
   }
   Ok(result)
 }
@@ -98,5 +164,63 @@ pub(crate) fn strip_hinting_all(doc: &mut Document, stats: &mut Stats) {
       s.dict.set("Length1", len as i64);
       stats.font_bytes_saved += saved;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use lopdf::dictionary;
+
+  #[test]
+  fn collect_form_fonts_includes_field_values_and_subset_fonts_protects_by_default() {
+    let mut doc = Document::with_version("1.7");
+    let font_id = doc.add_object(dictionary! {
+      "Type" => "Font",
+      "Subtype" => "Type1",
+      "BaseFont" => "Helvetica",
+    });
+    let _field_id = doc.add_object(dictionary! {
+      "FT" => "Tx",
+      "DA" => Object::string_literal("/F1 12 Tf 0 g"),
+      "V" => Object::String(vec![0x82, 0xA0], lopdf::StringFormat::Literal),
+    });
+    let pages_id = doc.add_object(dictionary! {
+      "Type" => "Pages",
+      "Kids" => Vec::<Object>::new(),
+      "Count" => 0,
+    });
+    let catalog_id = doc.add_object(dictionary! {
+      "Type" => "Catalog",
+      "Pages" => pages_id,
+      "AcroForm" => dictionary! {
+        "DR" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+      },
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let collected = collect_form_fonts(&doc).unwrap();
+    let codes = collected.get(&font_id).unwrap();
+    assert!(codes.contains(&b'A') && codes.contains(&0x82) && codes.contains(&0xA0));
+
+    let mut stats = Stats::default();
+    let mut opts = cli::default_opts();
+    subset_fonts(&mut doc, &[], &opts, &mut stats);
+    assert!(
+      stats
+        .notes
+        .iter()
+        .any(|n| n.contains("記入フォーム用フォント1件をサブセット化の対象から外した"))
+    );
+
+    let mut stats_sub = Stats::default();
+    opts.subset_form_fonts = true;
+    subset_fonts(&mut doc, &[], &opts, &mut stats_sub);
+    assert!(
+      stats_sub
+        .notes
+        .iter()
+        .any(|n| n.contains("フォーム用フォントはASCII範囲と既存の入力値だけ残した"))
+    );
   }
 }

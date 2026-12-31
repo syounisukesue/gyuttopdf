@@ -16,27 +16,40 @@ pub(crate) use lopdf::content::{Content, Operation};
 pub(crate) use lopdf::{Dictionary, Document, Object, ObjectId, SaveOptions, Stream};
 
 mod analyze;
+mod analyze_fonts;
+mod analyze_images;
+mod analyze_metrics;
+mod analyze_print;
 mod best;
 mod cff;
+mod cff_noncid;
 mod cffbuild;
 mod cffread;
 mod cffsubset;
 mod cleanup;
 mod cli;
+mod cli_validate;
+mod color_extra;
 mod content_opt;
+mod content_verify;
 mod convert;
 mod fallback;
+mod flatten;
 mod fontmerge;
 mod fonts;
 mod form;
 mod glyph_names;
 mod gray;
+mod guard;
 mod hinting;
+mod image_opt;
 mod image_pixels;
 mod image_size;
 mod images;
 mod inline;
+mod inline_expand;
 mod pdfa;
+mod prune_resources;
 mod simple_font;
 mod streams;
 mod strip;
@@ -48,12 +61,15 @@ pub(crate) use cffsubset::subset_cff_fonts;
 pub(crate) use cleanup::*;
 pub(crate) use cli::parse_args;
 pub(crate) use content_opt::*;
+pub(crate) use content_verify::*;
 pub(crate) use convert::*;
 pub(crate) use fallback::*;
+pub(crate) use flatten::*;
 pub(crate) use fontmerge::merge_font_subsets;
 pub(crate) use fonts::*;
 pub(crate) use form::*;
 pub(crate) use gray::*;
+pub(crate) use guard::*;
 pub(crate) use hinting::*;
 pub(crate) use image_pixels::*;
 pub(crate) use image_size::*;
@@ -96,12 +112,15 @@ pub(crate) struct Opts {
   pub(crate) quality: u8,
   pub(crate) dpi: f64,
   pub(crate) fonts: bool,
+  pub(crate) subset_form_fonts: bool,
   pub(crate) images: bool,
   pub(crate) content: bool,
   pub(crate) keep_metadata: bool,
   pub(crate) strip_structure: bool,
   pub(crate) strip_hinting: bool,
   pub(crate) color: Option<ColorTarget>,
+  pub(crate) mono_threshold: f64,
+  pub(crate) mono_dither: bool,
   pub(crate) strip_annotations: bool,
   pub(crate) strip_javascript: bool,
   pub(crate) strip_attachments: bool,
@@ -115,6 +134,7 @@ pub(crate) struct Opts {
   pub(crate) aggressive: bool,
   pub(crate) via_gs: bool,
   pub(crate) analyze: bool,
+  pub(crate) json: bool,
   pub(crate) best: bool,
   pub(crate) best_all: bool,
   pub(crate) chain: Option<String>,
@@ -124,6 +144,7 @@ pub(crate) struct Opts {
   pub(crate) subset: Option<Subset>,
   pub(crate) strict: bool,
   pub(crate) allow_larger: bool,
+  pub(crate) password: Option<String>,
   pub(crate) force: bool,
 }
 
@@ -163,12 +184,21 @@ pub(crate) fn run() -> Result<(), String> {
   let input_bytes =
     std::fs::read(&opts.input).map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
   if opts.analyze {
-    let doc = Document::load_mem(&input_bytes).map_err(|e| format!("PDFを読めない: {e}"))?;
-    if doc.trailer.get(b"Encrypt").is_ok() {
-      return Err("暗号化PDFは対象外 (復号してから渡す)".into());
+    let (doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
+    if let Some(w) = enc_warn
+      && !opts.json
+    {
+      println!("警告: {w}");
     }
     let (version, claims) = detect_input(&doc, &input_bytes);
-    analyze::analyze(&doc, &opts.input, input_bytes.len(), &version, &claims);
+    analyze::analyze(
+      &doc,
+      &opts.input,
+      input_bytes.len(),
+      &version,
+      &claims,
+      opts.json,
+    );
     return Ok(());
   }
   let output = opts
@@ -179,9 +209,9 @@ pub(crate) fn run() -> Result<(), String> {
     return Err("出力先が入力と同じ".into());
   }
   if opts.chain.is_some() || opts.best {
-    let doc = Document::load_mem(&input_bytes).map_err(|e| format!("PDFを読めない: {e}"))?;
-    if doc.trailer.get(b"Encrypt").is_ok() {
-      return Err("暗号化PDFは対象外 (復号してから渡す)".into());
+    let (doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
+    if let Some(w) = enc_warn {
+      println!("  警告: {w}");
     }
     if !opts.force && has_signature(&doc) {
       return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
@@ -193,6 +223,21 @@ pub(crate) fn run() -> Result<(), String> {
     return best::run_best(&opts, &output, input_bytes.len(), predicted);
   }
   if opts.via_gs {
+    let (gs_snapshot, enc_warn) =
+      match load_pdf_checking_encryption(&input_bytes, opts.password.as_deref()) {
+        Ok((d, w)) => (Some(capture_snapshot(&d)), w),
+        Err(e) if input_is_encrypted(&input_bytes) => return Err(e),
+        Err(_) => (None, None),
+      };
+    if !opts.force {
+      let signed = gs_snapshot.as_ref().map_or_else(
+        || input_has_signature_bytes(&input_bytes),
+        |s| s.has_signature,
+      );
+      if signed {
+        return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
+      }
+    }
     if opts.strict {
       return Err("--strict: gs の再蒸留では構造や注釈が失われるため中止する".into());
     }
@@ -201,8 +246,13 @@ pub(crate) fn run() -> Result<(), String> {
       let _ = std::fs::remove_file(&tmp_out);
       return Err(e);
     }
-    let gs_len = std::fs::metadata(&tmp_out).map(|m| m.len()).unwrap_or(0) as usize;
-    let (after, kept_input) = if (gs_len == 0 || gs_len >= input_bytes.len()) && !opts.allow_larger
+    let gs_bytes = std::fs::read(&tmp_out).unwrap_or_default();
+    let gs_verify_err = gs_snapshot
+      .as_ref()
+      .and_then(|snap| verify_gs_output(snap, &gs_bytes).err());
+    let gs_len = gs_bytes.len();
+    let (after, kept_input) = if gs_verify_err.is_some()
+      || ((gs_len == 0 || gs_len >= input_bytes.len()) && !opts.allow_larger)
     {
       let _ = std::fs::remove_file(&tmp_out);
       write_atomic(&output, &input_bytes)?;
@@ -224,20 +274,26 @@ pub(crate) fn run() -> Result<(), String> {
       (1.0 - after as f64 / before) * 100.0
     );
     println!("  警告: gs の再蒸留のため構造ツリー・レイヤー・注釈の一部は失われる");
-    if kept_input {
+    if let Some(w) = enc_warn {
+      println!("  警告: {w}");
+    }
+    if let Some(reason) = gs_verify_err {
+      println!("  警告: 出力の自己検証に失敗したため入力をそのまま書いた: {reason}");
+    } else if kept_input {
       println!("  注記: 縮まなかったため入力をそのまま書いた (--allow-larger で強制可)");
     }
     return Ok(());
   }
-  let mut doc = Document::load_mem(&input_bytes).map_err(|e| format!("PDFを読めない: {e}"))?;
-  if doc.trailer.get(b"Encrypt").is_ok() {
-    return Err("暗号化PDFは対象外 (復号してから渡す)".into());
-  }
+  let (mut doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
   if !opts.force && has_signature(&doc) {
     return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
   }
+  let input_snapshot = capture_snapshot(&doc);
 
   let mut stats = Stats::default();
+  if let Some(w) = enc_warn {
+    stats.warnings.push(w);
+  }
   let (in_version, in_claims) = detect_input(&doc, &input_bytes);
   if !in_claims.is_empty() {
     stats.notes.push(format!(
@@ -282,7 +338,14 @@ pub(crate) fn run() -> Result<(), String> {
   }
   if opts.fonts {
     subset_fonts(&mut doc, &contexts, &opts, &mut stats);
-    subset_cff_fonts(&mut doc, &contexts, &mut stats);
+    subset_cff_fonts(&mut doc, &contexts, opts.subset_form_fonts, &mut stats);
+    cff_noncid::subset_noncid_cff_fonts(&mut doc, &contexts, opts.subset_form_fonts, &mut stats);
+    color_extra::prune_unused_type3_charprocs(
+      &mut doc,
+      &contexts,
+      opts.subset_form_fonts,
+      &mut stats,
+    );
     merge_font_subsets(&mut doc, &mut stats);
     if opts.strip_hinting {
       strip_hinting_all(&mut doc, &mut stats);
@@ -293,10 +356,17 @@ pub(crate) fn run() -> Result<(), String> {
     reencode_images(&mut doc, &display, &opts, &mut stats);
   }
   if let Some(target) = opts.color {
-    convert_colors(&mut doc, &contexts, target, &mut stats);
-    stats
-      .warnings
-      .push(format!("色変換 {target:?} を行った (ICCなしの単純変換)"));
+    convert_colors(&mut doc, &contexts, target, opts.mono_threshold, &mut stats);
+    if target == ColorTarget::Mono {
+      stats.warnings.push(
+        "白黒2値変換 (--mono) を行った (階調と色が失われ、写真では内容が判別しにくくなる場合がある)"
+          .into(),
+      );
+    } else {
+      stats
+        .warnings
+        .push(format!("色変換 {target:?} を行った (ICCなしの単純変換)"));
+    }
   }
   if opts.flatten {
     let n = flatten_forms(&mut doc, &mut stats);
@@ -342,6 +412,10 @@ pub(crate) fn run() -> Result<(), String> {
   if opts.content {
     optimize_content_streams(&mut doc, &contexts, &mut stats);
   }
+  let _ = prune_resources::prune_unused_resources_and_defaults(
+    &mut doc,
+    opts.pdfa || opts.subset.is_some(),
+  );
   compact_widths(&mut doc);
   compact_tounicode(&mut doc);
   stats.objects_deduped = dedup_objects(&mut doc);
@@ -394,7 +468,16 @@ pub(crate) fn run() -> Result<(), String> {
     out_bytes = compressed;
   }
 
-  if out_bytes.len() >= input_bytes.len() && !opts.allow_larger && !force_write {
+  let mut verify_failed = false;
+  if let Err(reason) = verify_output(&input_snapshot, &out_bytes, opts.flatten, opts.brotli) {
+    verify_failed = true;
+    stats.warnings.push(format!(
+      "出力の自己検証に失敗したため入力をそのまま書く: {reason}"
+    ));
+  }
+  let keep_input_for_size =
+    !verify_failed && out_bytes.len() >= input_bytes.len() && !opts.allow_larger && !force_write;
+  if keep_input_for_size {
     stats
       .warnings
       .push("縮まなかったため入力をそのまま書く".into());
@@ -405,15 +488,16 @@ pub(crate) fn run() -> Result<(), String> {
       stats.warnings.join("\n  ")
     ));
   }
-  let (final_bytes, note) =
-    if out_bytes.len() >= input_bytes.len() && !opts.allow_larger && !force_write {
-      (
-        input_bytes.clone(),
-        Some("縮まなかったため入力をそのまま書いた (--allow-larger で強制可)"),
-      )
-    } else {
-      (out_bytes, None)
-    };
+  let (final_bytes, note) = if verify_failed {
+    (input_bytes.clone(), None)
+  } else if keep_input_for_size {
+    (
+      input_bytes.clone(),
+      Some("縮まなかったため入力をそのまま書いた (--allow-larger で強制可)"),
+    )
+  } else {
+    (out_bytes, None)
+  };
   write_atomic(&output, &final_bytes)?;
 
   let before = (input_bytes.len() as f64).max(1.0);

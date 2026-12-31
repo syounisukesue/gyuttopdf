@@ -3,7 +3,7 @@ use crate::*;
 // 注釈・JavaScript・添付ファイルの除去と、フォームのフラット化。
 // 表示内容を変えうる、または文書の機能を落とす処理なので、
 // 明示指定の場合だけ呼ぶ想定。失敗した要素は注記して残し、処理は続ける。
-fn catalog_remove(doc: &mut Document, key: &[u8]) -> bool {
+pub(crate) fn catalog_remove(doc: &mut Document, key: &[u8]) -> bool {
   doc
     .catalog_mut()
     .map(|c| c.remove(key).is_some())
@@ -28,7 +28,7 @@ fn catalog_nested_remove(doc: &mut Document, parent: &[u8], key: &[u8]) -> bool 
     _ => false,
   }
 }
-fn page_annots(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
+pub(crate) fn page_annots(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
   let Some(page) = doc.objects.get(&page_id).and_then(dict_of) else {
     return Vec::new();
   };
@@ -74,13 +74,61 @@ fn is_bad_action(doc: &Document, obj: &Object) -> bool {
     .map(bad_action_dict)
     .unwrap_or(false)
 }
-pub(crate) fn strip_javascript(doc: &mut Document, _stats: &mut Stats) -> usize {
+fn is_direct_bad(obj: &Object, bad_ids: &HashSet<ObjectId>) -> bool {
+  match obj {
+    Object::Reference(id) => bad_ids.contains(id),
+    Object::Dictionary(d) => bad_action_dict(d),
+    Object::Stream(s) => bad_action_dict(&s.dict),
+    _ => false,
+  }
+}
+
+/// 辞書・インライン副辞書・配列を再帰的に辿り、無害な GoTo 等は保ったまま
+/// 危険なアクション (JavaScript / Launch) と AA を除去する。
+fn clean_obj_actions(obj: &mut Object, bad_ids: &HashSet<ObjectId>, depth: usize) -> usize {
+  if depth > 24 {
+    return 0;
+  }
   let mut removed = 0;
-  for key in [b"OpenAction".as_slice(), b"AA"] {
-    if catalog_remove(doc, key) {
+  if let Some(d) = dict_of_mut(obj) {
+    if d.remove(b"AA").is_some() {
       removed += 1;
     }
+    for key in [b"OpenAction".as_slice(), b"A", b"PA", b"Next"] {
+      let direct_bad = d.get(key).is_ok_and(|v| is_direct_bad(v, bad_ids));
+      if direct_bad {
+        if d.remove(key).is_some() {
+          removed += 1;
+        }
+        continue;
+      }
+      if key == b"Next"
+        && let Ok(Object::Array(arr)) = d.get_mut(b"Next")
+      {
+        let before = arr.len();
+        arr.retain(|item| !is_direct_bad(item, bad_ids));
+        removed += before - arr.len();
+        if arr.is_empty() {
+          d.remove(b"Next");
+        }
+      }
+    }
+    let keys: Vec<Vec<u8>> = d.iter().map(|(k, _)| k.clone()).collect();
+    for k in keys {
+      if let Ok(v) = d.get_mut(&k) {
+        removed += clean_obj_actions(v, bad_ids, depth + 1);
+      }
+    }
+  } else if let Object::Array(arr) = obj {
+    for item in arr.iter_mut() {
+      removed += clean_obj_actions(item, bad_ids, depth + 1);
+    }
   }
+  removed
+}
+
+pub(crate) fn strip_javascript(doc: &mut Document, _stats: &mut Stats) -> usize {
+  let mut removed = 0;
   if catalog_nested_remove(doc, b"Names", b"JavaScript") {
     removed += 1;
   }
@@ -90,34 +138,11 @@ pub(crate) fn strip_javascript(doc: &mut Document, _stats: &mut Stats) -> usize 
     .filter(|(_, obj)| is_bad_action(doc, obj))
     .map(|(id, _)| *id)
     .collect();
-  for obj in doc.objects.values_mut() {
-    let Some(d) = dict_of_mut(obj) else { continue };
-    if d.remove(b"AA").is_some() {
-      removed += 1;
+  for (id, obj) in doc.objects.iter_mut() {
+    if bad_ids.contains(id) {
+      continue;
     }
-    for key in [b"A".as_slice(), b"PA"] {
-      let bad = match d.get(key) {
-        Ok(Object::Reference(id)) => bad_ids.contains(id),
-        Ok(Object::Dictionary(ad)) => bad_action_dict(ad),
-        _ => false,
-      };
-      if bad && d.remove(key).is_some() {
-        removed += 1;
-      }
-    }
-    let next_bad = match d.get(b"Next") {
-      Ok(Object::Reference(id)) => bad_ids.contains(id),
-      Ok(Object::Array(arr)) => arr.iter().any(|o| {
-        o.as_reference()
-          .map(|id| bad_ids.contains(&id))
-          .unwrap_or(false)
-      }),
-      Ok(Object::Dictionary(ad)) => bad_action_dict(ad),
-      _ => false,
-    };
-    if next_bad && d.remove(b"Next").is_some() {
-      removed += 1;
-    }
+    removed += clean_obj_actions(obj, &bad_ids, 0);
   }
   removed
 }
@@ -148,325 +173,56 @@ pub(crate) fn strip_attachments(doc: &mut Document, _stats: &mut Stats) -> usize
   }
   removed
 }
-type Affine = [f64; 6];
-fn compose(m: Affine, n: Affine) -> Affine {
-  [
-    m[0] * n[0] + m[1] * n[2],
-    m[0] * n[1] + m[1] * n[3],
-    m[2] * n[0] + m[3] * n[2],
-    m[2] * n[1] + m[3] * n[3],
-    m[4] * n[0] + m[5] * n[2] + n[4],
-    m[4] * n[1] + m[5] * n[3] + n[5],
-  ]
-}
-fn apply(m: Affine, x: f64, y: f64) -> (f64, f64) {
-  (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-}
-fn appearance_stream(doc: &Document, annot: &Dictionary) -> Option<ObjectId> {
-  let ap = get(doc, annot, b"AP").and_then(dict_of)?;
-  let n = ap.get(b"N").ok()?;
-  if let Ok(id) = n.as_reference()
-    && doc
-      .objects
-      .get(&id)
-      .map(|o| o.as_stream().is_ok())
-      .unwrap_or(false)
-  {
-    return Some(id);
-  }
-  let states = get(doc, ap, b"N").and_then(dict_of)?;
-  let state = get_name(doc, annot, b"AS")?;
-  states.get(state).ok()?.as_reference().ok()
-}
-fn appearance_matrix(doc: &Document, annot: &Dictionary, stream_id: ObjectId) -> Option<Affine> {
-  let rect = get_numbers(doc, annot, b"Rect", 4)?;
-  let (rx1, ry1) = (rect[0].min(rect[2]), rect[1].min(rect[3]));
-  let (rw, rh) = ((rect[2] - rect[0]).abs(), (rect[3] - rect[1]).abs());
-  if rw <= 0.0 || rh <= 0.0 {
-    return None;
-  }
-  let stream = doc.objects.get(&stream_id)?.as_stream().ok()?;
-  let bbox = get_numbers(doc, &stream.dict, b"BBox", 4)?;
-  let matrix: Affine = match get_numbers(doc, &stream.dict, b"Matrix", 6) {
-    Some(v) => [v[0], v[1], v[2], v[3], v[4], v[5]],
-    None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-  };
-  let corners = [
-    apply(matrix, bbox[0], bbox[1]),
-    apply(matrix, bbox[0], bbox[3]),
-    apply(matrix, bbox[2], bbox[1]),
-    apply(matrix, bbox[2], bbox[3]),
-  ];
-  let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-  let max_x = corners
-    .iter()
-    .map(|c| c.0)
-    .fold(f64::NEG_INFINITY, f64::max);
-  let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-  let max_y = corners
-    .iter()
-    .map(|c| c.1)
-    .fold(f64::NEG_INFINITY, f64::max);
-  if max_x - min_x <= 0.0 || max_y - min_y <= 0.0 {
-    return None;
-  }
-  let sx = rw / (max_x - min_x);
-  let sy = rh / (max_y - min_y);
-  let to_rect: Affine = [sx, 0.0, 0.0, sy, rx1 - min_x * sx, ry1 - min_y * sy];
-  Some(compose(matrix, to_rect))
-}
-fn fmt_num(v: f64) -> String {
-  let r = (v * 10_000.0).round() / 10_000.0;
-  if r.fract() == 0.0 {
-    format!("{}", r as i64)
-  } else {
-    format!("{r}")
-  }
-}
-fn register_xobject(
-  doc: &mut Document,
-  page_id: ObjectId,
-  stream_id: ObjectId,
-  counter: &mut usize,
-) -> Option<Vec<u8>> {
-  let mut resources = page_resources(doc, page_id).unwrap_or_default();
-  let mut xobjects = get(doc, &resources, b"XObject")
-    .and_then(dict_of)
-    .cloned()
-    .unwrap_or_default();
-  let name = loop {
-    *counter += 1;
-    let candidate = format!("GyuttoFlat{counter}").into_bytes();
-    if xobjects.get(&candidate).is_err() {
-      break candidate;
-    }
-  };
-  xobjects.set(name.clone(), Object::Reference(stream_id));
-  resources.set("XObject", Object::Dictionary(xobjects));
-  let page = doc.objects.get_mut(&page_id).and_then(dict_of_mut)?;
-  page.set("Resources", Object::Dictionary(resources));
-  Some(name)
-}
-fn append_content(doc: &mut Document, page_id: ObjectId, code: String) -> bool {
-  let stream_id = doc.add_object(Stream::new(Dictionary::new(), code.into_bytes()));
-  let raw = doc
-    .objects
-    .get(&page_id)
-    .and_then(dict_of)
-    .and_then(|p| p.get(b"Contents").ok().cloned());
-  match raw {
-    None => {
-      if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut) {
-        page.set("Contents", Object::Reference(stream_id));
-        true
-      } else {
-        false
-      }
-    }
-    Some(Object::Array(mut arr)) => {
-      arr.push(Object::Reference(stream_id));
-      if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut) {
-        page.set("Contents", Object::Array(arr));
-        true
-      } else {
-        false
-      }
-    }
-    Some(Object::Reference(id)) => {
-      let is_array = doc
-        .objects
-        .get(&id)
-        .map(|o| matches!(o, Object::Array(_)))
-        .unwrap_or(false);
-      if is_array {
-        if let Some(Object::Array(arr)) = doc.objects.get_mut(&id) {
-          arr.push(Object::Reference(stream_id));
-          true
-        } else {
-          false
-        }
-      } else if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut) {
-        page.set(
-          "Contents",
-          Object::Array(vec![Object::Reference(id), Object::Reference(stream_id)]),
-        );
-        true
-      } else {
-        false
-      }
-    }
-    Some(_) => false,
-  }
-}
-fn remove_annots(doc: &mut Document, page_id: ObjectId, done: &HashSet<ObjectId>) {
-  let raw = doc
-    .objects
-    .get(&page_id)
-    .and_then(dict_of)
-    .and_then(|p| p.get(b"Annots").ok().cloned());
-  let keep = |arr: &[Object]| -> Vec<Object> {
-    arr
-      .iter()
-      .filter(|o| {
-        o.as_reference()
-          .map(|id| !done.contains(&id))
-          .unwrap_or(true)
-      })
-      .cloned()
-      .collect()
-  };
-  match raw {
-    Some(Object::Array(arr)) => {
-      let kept = keep(&arr);
-      if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut) {
-        if kept.is_empty() {
-          page.remove(b"Annots");
-        } else {
-          page.set("Annots", Object::Array(kept));
-        }
-      }
-    }
-    Some(Object::Reference(id)) => {
-      let kept = doc
-        .objects
-        .get(&id)
-        .and_then(|o| o.as_array().ok())
-        .map(|arr| keep(arr));
-      if let Some(kept) = kept {
-        if kept.is_empty() {
-          if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut) {
-            page.remove(b"Annots");
-          }
-        } else if let Some(Object::Array(arr)) = doc.objects.get_mut(&id) {
-          *arr = kept;
-        }
-      }
-    }
-    _ => {}
-  }
-}
-pub(crate) fn flatten_forms(doc: &mut Document, stats: &mut Stats) -> usize {
-  let mut flattened = 0;
-  let mut no_appearance = 0;
-  let mut rotated = 0;
-  let mut hidden = 0;
-  let mut counter = 0;
-  let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
-  for page_id in pages {
-    let annots = page_annots(doc, page_id);
-    let mut done: HashSet<ObjectId> = HashSet::new();
-    for annot_id in annots {
-      let Some(annot) = doc.objects.get(&annot_id).and_then(dict_of).cloned() else {
-        continue;
-      };
-      if get_i64(doc, &annot, b"Rotate").unwrap_or(0) != 0 {
-        rotated += 1;
-        continue;
-      }
-      let flags = get_i64(doc, &annot, b"F").unwrap_or(0);
-      if flags & 0b10_0011 != 0 {
-        hidden += 1;
-        continue;
-      }
-      let Some(stream_id) = appearance_stream(doc, &annot) else {
-        no_appearance += 1;
-        continue;
-      };
-      let Some(m) = appearance_matrix(doc, &annot, stream_id) else {
-        no_appearance += 1;
-        continue;
-      };
-      let stream_id = {
-        let needs_subtype = doc
-          .objects
-          .get(&stream_id)
-          .and_then(|o| o.as_stream().ok())
-          .map(|s| s.dict.get(b"Subtype").is_err())
-          .unwrap_or(false);
-        if needs_subtype {
-          match doc.objects.get(&stream_id).cloned() {
-            Some(Object::Stream(mut s)) => {
-              s.dict.set("Subtype", Object::Name(b"Form".to_vec()));
-              doc.add_object(Object::Stream(s))
-            }
-            _ => stream_id,
-          }
-        } else {
-          stream_id
-        }
-      };
-      let Some(name) = register_xobject(doc, page_id, stream_id, &mut counter) else {
-        continue;
-      };
-      let code = format!(
-        "q {} {} {} {} {} {} cm /{} Do Q\n",
-        fmt_num(m[0]),
-        fmt_num(m[1]),
-        fmt_num(m[2]),
-        fmt_num(m[3]),
-        fmt_num(m[4]),
-        fmt_num(m[5]),
-        String::from_utf8_lossy(&name)
-      );
-      if append_content(doc, page_id, code) {
-        done.insert(annot_id);
-        flattened += 1;
-      }
-    }
-    if !done.is_empty() {
-      remove_annots(doc, page_id, &done);
-    }
-  }
-  if no_appearance > 0 {
-    stats.notes.push(format!(
-      "外観ストリームがない注釈{no_appearance}件は焼き込まず残した"
-    ));
-  }
-  if rotated > 0 {
-    stats
-      .notes
-      .push(format!("回転した注釈{rotated}件は焼き込まず残した"));
-  }
-  if hidden > 0 {
-    stats
-      .notes
-      .push(format!("非表示の注釈{hidden}件は焼き込まず残した"));
-  }
-  catalog_remove(doc, b"AcroForm");
-  flattened
-}
 #[cfg(test)]
 mod tests {
   use super::*;
+
   fn dict(pairs: Vec<(&str, Object)>) -> Dictionary {
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
   }
+
   fn name(n: &str) -> Object {
     Object::Name(n.as_bytes().to_vec())
   }
+
   fn ints(v: &[i64]) -> Object {
     Object::Array(v.iter().map(|n| Object::Integer(*n)).collect())
   }
-  fn sample_doc() -> (Document, ObjectId) {
+
+  #[test]
+  fn strip_javascript_cleans_inline_next_chains_and_keeps_goto() {
     let mut doc = Document::new();
-    let mut ap = Dictionary::new();
-    ap.set("Subtype", name("Form"));
-    ap.set("BBox", ints(&[0, 0, 100, 20]));
-    let ap_id = doc.add_object(Stream::new(ap, b"0 0 100 20 re f".to_vec()));
-    let annot_id = doc.add_object(Object::Dictionary(dict(vec![
-      ("Subtype", name("Widget")),
-      ("Rect", ints(&[50, 700, 150, 720])),
+    let indirect_js = doc.add_object(Object::Dictionary(dict(vec![("S", name("JavaScript"))])));
+    let link_id = doc.add_object(Object::Dictionary(dict(vec![
+      ("Subtype", name("Link")),
       (
-        "AP",
-        Object::Dictionary(dict(vec![("N", Object::Reference(ap_id))])),
+        "A",
+        Object::Dictionary(dict(vec![
+          ("S", name("GoTo")),
+          (
+            "Next",
+            Object::Array(vec![
+              Object::Dictionary(dict(vec![("S", name("JavaScript"))])),
+              Object::Dictionary(dict(vec![
+                ("S", name("URI")),
+                ("Next", Object::Reference(indirect_js)),
+              ])),
+            ]),
+          ),
+        ])),
+      ),
+      (
+        "AA",
+        Object::Dictionary(dict(vec![(
+          "O",
+          Object::Dictionary(dict(vec![("S", name("JavaScript"))])),
+        )])),
       ),
     ])));
-    let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT ET".to_vec()));
     let page_id = doc.add_object(Object::Dictionary(dict(vec![
       ("Type", name("Page")),
       ("MediaBox", ints(&[0, 0, 612, 792])),
-      ("Contents", Object::Reference(content_id)),
-      ("Annots", Object::Array(vec![Object::Reference(annot_id)])),
+      ("Annots", Object::Array(vec![Object::Reference(link_id)])),
     ])));
     let pages_id = doc.add_object(Object::Dictionary(dict(vec![
       ("Type", name("Pages")),
@@ -483,54 +239,19 @@ mod tests {
       ),
     ])));
     doc.trailer.set("Root", Object::Reference(catalog_id));
-    (doc, page_id)
-  }
-  #[test]
-  fn flatten_bakes_appearance_and_drops_acroform() {
-    let (mut doc, page_id) = sample_doc();
+
     let mut stats = Stats::default();
-    assert_eq!(flatten_forms(&mut doc, &mut stats), 1);
-    let page = doc.objects.get(&page_id).and_then(dict_of).unwrap().clone();
-    assert!(page.get(b"Annots").is_err());
-    let contents = get(&doc, &page, b"Contents")
-      .and_then(|o| o.as_array().ok())
-      .unwrap()
-      .clone();
-    assert_eq!(contents.len(), 2);
-    let added = contents[1].as_reference().unwrap();
-    let code = doc
-      .objects
-      .get(&added)
-      .and_then(|o| o.as_stream().ok())
-      .map(|s| String::from_utf8_lossy(&s.content).into_owned())
-      .unwrap();
-    assert_eq!(code, "q 1 0 0 1 50 700 cm /GyuttoFlat1 Do Q\n");
-    assert!(doc.catalog().unwrap().get(b"AcroForm").is_err());
-  }
-  #[test]
-  fn strip_javascript_keeps_goto_and_strip_annotations() {
-    let (mut doc, page_id) = sample_doc();
-    let link_id = doc.add_object(Object::Dictionary(dict(vec![
-      ("Subtype", name("Link")),
-      ("A", Object::Dictionary(dict(vec![("S", name("GoTo"))]))),
-      (
-        "AA",
-        Object::Dictionary(dict(vec![(
-          "O",
-          Object::Dictionary(dict(vec![("S", name("JavaScript"))])),
-        )])),
-      ),
-    ])));
-    if let Some(page) = doc.objects.get_mut(&page_id).and_then(dict_of_mut)
-      && let Ok(Object::Array(arr)) = page.get_mut(b"Annots")
-    {
-      arr.push(Object::Reference(link_id));
-    }
-    let mut stats = Stats::default();
-    assert_eq!(strip_javascript(&mut doc, &mut stats), 2); // OpenActionとAA
+    // OpenAction (1) + AA (1) + Next配列内インラインJS (1) + URI配下Nextの間接JS (1) = 4
+    assert_eq!(strip_javascript(&mut doc, &mut stats), 4);
     let link = doc.objects.get(&link_id).and_then(dict_of).unwrap();
-    assert!(link.get(b"A").is_ok() && link.get(b"AA").is_err());
-    assert_eq!(strip_annotations(&mut doc, &mut stats), 2);
+    assert!(link.get(b"AA").is_err());
+    let a_dict = link.get(b"A").unwrap().as_dict().unwrap();
+    assert_eq!(get_name(&doc, a_dict, b"S"), Some(b"GoTo".as_slice()));
+    let next_arr = a_dict.get(b"Next").unwrap().as_array().unwrap();
+    assert_eq!(next_arr.len(), 1);
+    assert!(next_arr[0].as_dict().unwrap().get(b"Next").is_err());
+
+    assert_eq!(strip_annotations(&mut doc, &mut stats), 1);
     let page = doc.objects.get(&page_id).and_then(dict_of).unwrap();
     assert!(page.get(b"Annots").is_err());
     assert!(doc.catalog().unwrap().get(b"AcroForm").is_err());

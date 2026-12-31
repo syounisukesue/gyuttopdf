@@ -15,13 +15,16 @@ struct CffJob {
   used_cids: BTreeSet<u16>,
 }
 
+type CollectedCids = (HashMap<ObjectId, BTreeSet<u16>>, HashSet<ObjectId>);
+
 /// 使用CIDを Type0 フォントごとに集める。
 /// 確定できない場合は None (全体を見送る)。
 fn collect_used_cids(
   doc: &Document,
   contexts: &[Context],
+  subset_form_fonts: bool,
   stats: &mut Stats,
-) -> Option<HashMap<ObjectId, BTreeSet<u16>>> {
+) -> Option<CollectedCids> {
   let mut used: HashMap<ObjectId, BTreeSet<u16>> = HashMap::new();
   let mut fallback_used: HashMap<ObjectId, Vec<Vec<u8>>> = HashMap::new();
   let mut last_page: Option<ObjectId> = None;
@@ -94,11 +97,18 @@ fn collect_used_cids(
       collect_cids(&mut used, *font_id, bytes);
     }
   }
-  // フォーム入力で後から描く文字は、ASCII範囲を残すことで扱う
+  let mut protected = HashSet::new();
   match collect_form_fonts(doc) {
     Ok(form_fonts) => {
-      for font_id in form_fonts.keys() {
-        used.entry(*font_id).or_default().extend(0x20..=0x7e);
+      if subset_form_fonts {
+        for (font_id, codes) in &form_fonts {
+          let entry = used.entry(*font_id).or_default();
+          entry.extend(0x20..=0x7e);
+          let bytes: Vec<u8> = codes.iter().copied().collect();
+          collect_cids(&mut used, *font_id, &bytes);
+        }
+      } else {
+        protected.extend(form_fonts.keys().copied());
       }
     }
     Err(msg) => {
@@ -106,7 +116,16 @@ fn collect_used_cids(
       return None;
     }
   }
-  Some(used)
+  Some((used, protected))
+}
+
+fn type0_font_file3(doc: &Document, font_id: ObjectId) -> Option<ObjectId> {
+  let font = doc.objects.get(&font_id).and_then(dict_of)?;
+  let descendants = get(doc, font, b"DescendantFonts")?.as_array().ok()?;
+  let descendant_id = descendants.first()?.as_reference().ok()?;
+  let descendant = doc.objects.get(&descendant_id).and_then(dict_of)?;
+  let descriptor = get(doc, descendant, b"FontDescriptor").and_then(dict_of)?;
+  descriptor.get(b"FontFile3").ok()?.as_reference().ok()
 }
 
 /// 対象フォントなら (FontFile3 のID) を返す。
@@ -166,9 +185,12 @@ fn cff_job(
 pub(crate) fn subset_cff_fonts(
   doc: &mut Document,
   contexts: &[Context],
+  subset_form_fonts: bool,
   stats: &mut Stats,
 ) -> usize {
-  let Some(used) = collect_used_cids(doc, contexts, stats) else {
+  let Some((used, protected_form_fonts)) =
+    collect_used_cids(doc, contexts, subset_form_fonts, stats)
+  else {
     return 0;
   };
 
@@ -186,6 +208,12 @@ pub(crate) fn subset_cff_fonts(
   let mut jobs: Vec<CffJob> = Vec::new();
   let mut ineligible_files: HashSet<ObjectId> = HashSet::new();
   for fid in type0_ids {
+    if protected_form_fonts.contains(&fid) {
+      if let Some(file_id) = type0_font_file3(doc, fid) {
+        ineligible_files.insert(file_id);
+      }
+      continue;
+    }
     match cff_job(doc, fid, used.get(&fid)) {
       Ok(Some(job)) => jobs.push(job),
       Ok(None) => {}
@@ -299,6 +327,6 @@ mod tests {
   fn empty_document() {
     let mut doc = Document::new();
     let mut stats = Stats::default();
-    assert_eq!(subset_cff_fonts(&mut doc, &[], &mut stats), 0);
+    assert_eq!(subset_cff_fonts(&mut doc, &[], false, &mut stats), 0);
   }
 }

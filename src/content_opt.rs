@@ -25,7 +25,11 @@ pub(crate) fn optimize_content_streams(
       .objects
       .get(&stream_id)
       .and_then(|o| o.as_stream().ok())
-      .and_then(|s| s.decompressed_content().ok().map(|p| (s.content.len(), p)))
+      .and_then(|s| {
+        decompress_stream_limited(s, MAX_STREAM_DECOMPRESSED_BYTES)
+          .ok()
+          .map(|p| (s.content.len(), p))
+      })
     else {
       continue;
     };
@@ -36,9 +40,7 @@ pub(crate) fn optimize_content_streams(
     .encode() else {
       continue;
     };
-    // 書き直した結果を読み戻し、色設定と矩形短縮を除いて
-    // 元の演算子列と一致することを確かめる。解析や書き出しで
-    // 演算子が落ちた場合はそのストリームを触らない。
+    let encoded = shorten_numeric_literals(&encoded);
     let Some(reparsed) = Content::decode_strict(&encoded).ok().map(|c| c.operations) else {
       stats
         .notes
@@ -68,13 +70,65 @@ pub(crate) fn optimize_content_streams(
   }
 }
 
-/// 塗り/線それぞれの色空間状態。
-/// `collapsed_from` が Some の間、実際の色空間は DeviceGray に切り替わっており、
-/// 元の色空間名を保持している。灰色でない色が来たら元へ戻す。
 #[derive(Clone, Default)]
 pub(crate) struct ColorSide {
   pub(crate) cs: Option<Vec<u8>>,
   pub(crate) collapsed_from: Option<Vec<u8>>,
+  pub(crate) last_val: Option<(String, Vec<i64>)>,
+}
+
+#[derive(Clone, Default)]
+struct OptState {
+  fill: ColorSide,
+  stroke: ColorSide,
+  font: Option<(Vec<u8>, i64)>,
+  last_gs: Option<Vec<u8>>,
+}
+
+fn quantize(ops: &[Object]) -> Option<Vec<i64>> {
+  ops
+    .iter()
+    .map(|o| o.as_float_f64().ok().map(|v| (v * 10_000.0).round() as i64))
+    .collect()
+}
+
+pub(crate) fn is_identity_cm(op: &Operation) -> bool {
+  operands_matrix(op).is_some_and(|m| {
+    (m[0] - 1.0).abs() < 1e-6
+      && m[1].abs() < 1e-6
+      && m[2].abs() < 1e-6
+      && (m[3] - 1.0).abs() < 1e-6
+      && m[4].abs() < 1e-6
+      && m[5].abs() < 1e-6
+  })
+}
+
+fn emit_color_if_changed(side: &mut ColorSide, op: Operation, out: &mut Vec<Operation>) {
+  if let Some(q) = quantize(&op.operands) {
+    let key = (op.operator.clone(), q);
+    if side.last_val.as_ref() == Some(&key) {
+      return;
+    }
+    side.last_val = Some(key);
+  } else {
+    side.last_val = None;
+  }
+  out.push(op);
+}
+
+fn cmyk_gray_value(op: &Operation) -> Option<f64> {
+  if op.operands.len() != 4 {
+    return None;
+  }
+  let c = op.operands[0].as_float_f64().ok()?;
+  let m = op.operands[1].as_float_f64().ok()?;
+  let y = op.operands[2].as_float_f64().ok()?;
+  let k = op.operands[3].as_float_f64().ok()?;
+  if c.abs() <= 1e-6 && m.abs() <= 1e-6 && y.abs() <= 1e-6 {
+    Some((1.0 - k).clamp(0.0, 1.0))
+  } else {
+    None
+  }
 }
 
 pub(crate) fn optimize_operations(
@@ -83,13 +137,13 @@ pub(crate) fn optimize_operations(
   resources_list: &[Option<Dictionary>],
 ) -> Vec<Operation> {
   let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
-  let mut fill = ColorSide::default();
-  let mut stroke = ColorSide::default();
-  let mut saved: Vec<(ColorSide, ColorSide)> = Vec::new();
+  let mut st = OptState::default();
+  let mut saved: Vec<OptState> = Vec::new();
 
   let mut i = 0;
   while i < ops.len() {
     if let Some(rect) = match_rectangle(&ops[i..]) {
+      st.last_gs = None;
       out.push(rect);
       i += 5;
       continue;
@@ -97,63 +151,132 @@ pub(crate) fn optimize_operations(
     let op = &ops[i];
     let next = ops.get(i + 1);
     i += 1;
+    if op.operator != "gs" {
+      st.last_gs = None;
+    }
     match op.operator.as_str() {
       "q" => {
-        saved.push((fill.clone(), stroke.clone()));
+        saved.push(st.clone());
         out.push(op.clone());
       }
       "Q" => {
-        if let Some((f, s)) = saved.pop() {
-          fill = f;
-          stroke = s;
+        if let Some(prev) = saved.pop() {
+          st = prev;
         }
+        if out.last().is_some_and(|o| o.operator == "q") {
+          out.pop();
+        } else {
+          out.push(op.clone());
+        }
+      }
+      "cm" if is_identity_cm(op) => {}
+      "Tf" => {
+        if let (Some(name), Some(size)) = (
+          op.operands.first().and_then(|o| o.as_name().ok()),
+          op.operands.get(1).and_then(|o| o.as_float_f64().ok()),
+        ) {
+          let key = (name.to_vec(), (size * 1000.0).round() as i64);
+          if st.font.as_ref() == Some(&key) {
+            continue;
+          }
+          st.font = Some(key);
+        } else {
+          st.font = None;
+        }
+        out.push(round_operation(op.clone()));
+      }
+      "gs" => {
+        if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+          if st.last_gs.as_deref() == Some(name) {
+            continue;
+          }
+          st.last_gs = Some(name.to_vec());
+        }
+        // gs はフォントや色空間・透明度をまとめて変えうるため色/フォント追跡は安全側でリセット
+        st.font = None;
+        st.fill.last_val = None;
+        st.stroke.last_val = None;
         out.push(op.clone());
       }
-      "cs" => handle_cs(op, next, &mut fill, "sc", &mut out),
-      "CS" => handle_cs(op, next, &mut stroke, "SC", &mut out),
-      "sc" | "scn" => handle_sc(doc, op, &mut fill, "g", "cs", resources_list, &mut out),
-      "SC" | "SCN" => handle_sc(doc, op, &mut stroke, "G", "CS", resources_list, &mut out),
+      "Do" => {
+        st.font = None;
+        st.fill.last_val = None;
+        st.stroke.last_val = None;
+        out.push(op.clone());
+      }
+      "cs" => handle_cs(op, next, &mut st.fill, "sc", &mut out),
+      "CS" => handle_cs(op, next, &mut st.stroke, "SC", &mut out),
+      "sc" | "scn" => handle_sc(doc, op, &mut st.fill, "g", "cs", resources_list, &mut out),
+      "SC" | "SCN" => handle_sc(doc, op, &mut st.stroke, "G", "CS", resources_list, &mut out),
       "rg" => {
-        fill = ColorSide {
-          cs: Some(b"DeviceRGB".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        if let Some(gray) = gray_value(op) {
+          st.fill.cs = Some(b"DeviceGray".to_vec());
+          st.fill.collapsed_from = None;
+          emit_color_if_changed(
+            &mut st.fill,
+            Operation::new("g", vec![number(gray)]),
+            &mut out,
+          );
+        } else {
+          st.fill.cs = Some(b"DeviceRGB".to_vec());
+          st.fill.collapsed_from = None;
+          emit_color_if_changed(&mut st.fill, round_operation(op.clone()), &mut out);
+        }
       }
       "RG" => {
-        stroke = ColorSide {
-          cs: Some(b"DeviceRGB".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        if let Some(gray) = gray_value(op) {
+          st.stroke.cs = Some(b"DeviceGray".to_vec());
+          st.stroke.collapsed_from = None;
+          emit_color_if_changed(
+            &mut st.stroke,
+            Operation::new("G", vec![number(gray)]),
+            &mut out,
+          );
+        } else {
+          st.stroke.cs = Some(b"DeviceRGB".to_vec());
+          st.stroke.collapsed_from = None;
+          emit_color_if_changed(&mut st.stroke, round_operation(op.clone()), &mut out);
+        }
       }
       "g" => {
-        fill = ColorSide {
-          cs: Some(b"DeviceGray".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        st.fill.cs = Some(b"DeviceGray".to_vec());
+        st.fill.collapsed_from = None;
+        emit_color_if_changed(&mut st.fill, round_operation(op.clone()), &mut out);
       }
       "G" => {
-        stroke = ColorSide {
-          cs: Some(b"DeviceGray".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        st.stroke.cs = Some(b"DeviceGray".to_vec());
+        st.stroke.collapsed_from = None;
+        emit_color_if_changed(&mut st.stroke, round_operation(op.clone()), &mut out);
       }
       "k" => {
-        fill = ColorSide {
-          cs: Some(b"DeviceCMYK".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        if let Some(gray) = cmyk_gray_value(op) {
+          st.fill.cs = Some(b"DeviceGray".to_vec());
+          st.fill.collapsed_from = None;
+          emit_color_if_changed(
+            &mut st.fill,
+            Operation::new("g", vec![number(gray)]),
+            &mut out,
+          );
+        } else {
+          st.fill.cs = Some(b"DeviceCMYK".to_vec());
+          st.fill.collapsed_from = None;
+          emit_color_if_changed(&mut st.fill, round_operation(op.clone()), &mut out);
+        }
       }
       "K" => {
-        stroke = ColorSide {
-          cs: Some(b"DeviceCMYK".to_vec()),
-          collapsed_from: None,
-        };
-        out.push(round_operation(op.clone()));
+        if let Some(gray) = cmyk_gray_value(op) {
+          st.stroke.cs = Some(b"DeviceGray".to_vec());
+          st.stroke.collapsed_from = None;
+          emit_color_if_changed(
+            &mut st.stroke,
+            Operation::new("G", vec![number(gray)]),
+            &mut out,
+          );
+        } else {
+          st.stroke.cs = Some(b"DeviceCMYK".to_vec());
+          st.stroke.collapsed_from = None;
+          emit_color_if_changed(&mut st.stroke, round_operation(op.clone()), &mut out);
+        }
       }
       _ => out.push(round_operation(op.clone())),
     }
@@ -173,9 +296,6 @@ pub(crate) fn handle_cs(
     .first()
     .and_then(|o| o.as_name().ok())
     .map(|n| n.to_vec());
-  // 灰色に畳んだ状態で元の色空間の再指定が来て、直後に灰色の sc が続くなら
-  // 再指定は落として畳んだままにする (cs は色を初期値に戻すので、
-  // 間に描画が挟まる場合は落とせない。直後が sc の場合だけ落とす)。
   if let (Some(orig), Some(name)) = (&side.collapsed_from, &name)
     && orig == name
     && let Some(next) = next
@@ -189,6 +309,7 @@ pub(crate) fn handle_cs(
   }
   side.cs = name;
   side.collapsed_from = None;
+  side.last_val = None;
   out.push(op.clone());
 }
 
@@ -212,19 +333,18 @@ pub(crate) fn handle_sc(
       if side.collapsed_from.is_none() {
         side.collapsed_from = side.cs.clone();
       }
-      out.push(Operation::new(gray_op, vec![number(gray)]));
+      emit_color_if_changed(side, Operation::new(gray_op, vec![number(gray)]), out);
       return;
     }
   }
-  // 灰色でない色: 畳んでいたら元の色空間へ戻してから書く
   if let Some(orig) = side.collapsed_from.take() {
     out.push(Operation::new(cs_op, vec![Object::Name(orig.clone())]));
     side.cs = Some(orig);
+    side.last_val = None;
   }
-  out.push(round_operation(op.clone()));
+  emit_color_if_changed(side, round_operation(op.clone()), out);
 }
 
-/// 3成分が等しい sc/SC なら灰色の値を返す。
 pub(crate) fn gray_value(op: &Operation) -> Option<f64> {
   if op.operands.len() != 3 {
     return None;
@@ -246,7 +366,6 @@ pub(crate) fn is_device_rgb(
   if cs == b"DeviceRGB" {
     return true;
   }
-  // ありうる全ての資源で DeviceRGB に解決できる場合だけ
   !resources_list.is_empty()
     && resources_list.iter().all(|resources| {
       let map = resource_map(doc, resources.as_ref(), b"ColorSpace");
@@ -260,7 +379,6 @@ pub(crate) fn is_device_rgb(
     })
 }
 
-/// m l l l h の軸平行矩形を re に置き換える。
 pub(crate) fn match_rectangle(ops: &[Operation]) -> Option<Operation> {
   if ops.len() < 5 {
     return None;
@@ -275,18 +393,10 @@ pub(crate) fn match_rectangle(ops: &[Operation]) -> Option<Operation> {
       op.operands.get(1)?.as_float_f64().ok()?,
     ))
   };
-  let p0 = pt(&ops[0])?;
-  let p1 = pt(&ops[1])?;
-  let p2 = pt(&ops[2])?;
-  let p3 = pt(&ops[3])?;
+  let (p0, p1, p2, p3) = (pt(&ops[0])?, pt(&ops[1])?, pt(&ops[2])?, pt(&ops[3])?);
   let eps = 1e-6;
-  let axis_aligned =
-    |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < eps || (a.1 - b.1).abs() < eps;
-  if !axis_aligned(p0, p1)
-    || !axis_aligned(p1, p2)
-    || !axis_aligned(p2, p3)
-    || !axis_aligned(p3, p0)
-  {
+  let axis = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < eps || (a.1 - b.1).abs() < eps;
+  if !axis(p0, p1) || !axis(p1, p2) || !axis(p2, p3) || !axis(p3, p0) {
     return None;
   }
   if (p0.0 - p2.0).abs() < eps || (p0.1 - p2.1).abs() < eps {
@@ -316,9 +426,22 @@ pub(crate) fn match_rectangle(ops: &[Operation]) -> Option<Operation> {
   ))
 }
 
-/// 実数を小数4桁に丸める。整数になれば整数として書く。
+/// 実数を小数4桁に丸める。絶対値 0.01 未満の非ゼロ値は cm / Tm が 0 に潰れないよう
+/// 有効4桁で丸め、回転誤差などの極小値 (1e-12 未満) や非有限値は 0 に落とす。
+pub(crate) fn round_f64(v: f64) -> f64 {
+  if !v.is_finite() || v == 0.0 || v.abs() < 1e-12 {
+    0.0
+  } else if v.abs() < 0.01 {
+    let exp = 3 - v.abs().log10().floor() as i32;
+    let scale = 10f64.powi(exp);
+    (v * scale).round() / scale
+  } else {
+    (v * 10_000.0).round() / 10_000.0
+  }
+}
+
 pub(crate) fn number(v: f64) -> Object {
-  let rounded = (v * 10_000.0).round() / 10_000.0;
+  let rounded = round_f64(v);
   if rounded.fract() == 0.0 && rounded.abs() < 1e15 {
     Object::Integer(rounded as i64)
   } else {
@@ -330,17 +453,11 @@ pub(crate) fn round_operation(mut op: Operation) -> Operation {
   fn round_obj(obj: &mut Object) {
     match obj {
       Object::Real(v) => *obj = number(*v),
-      Object::Array(a) => {
-        for item in a.iter_mut() {
-          round_obj(item);
-        }
-      }
+      Object::Array(a) => a.iter_mut().for_each(round_obj),
       _ => {}
     }
   }
-  for operand in op.operands.iter_mut() {
-    round_obj(operand);
-  }
+  op.operands.iter_mut().for_each(round_obj);
   op
 }
 
@@ -357,7 +474,7 @@ mod tests {
   }
 
   #[test]
-  fn rectangle_collapses() {
+  fn rectangle_collapses_and_non_rectangle_kept() {
     let ops = vec![
       op("m", vec![real(10.0), real(20.0)]),
       op("l", vec![real(110.0), real(20.0)]),
@@ -365,53 +482,49 @@ mod tests {
       op("l", vec![real(10.0), real(70.0)]),
       op("h", vec![]),
     ];
-    let rect = match_rectangle(&ops).expect("矩形になるはず");
-    assert_eq!(rect.operator, "re");
-    assert_eq!(rect.operands.len(), 4);
-  }
-
-  #[test]
-  fn non_rectangle_kept() {
-    let ops = vec![
+    assert_eq!(match_rectangle(&ops).unwrap().operator, "re");
+    let bad = vec![
       op("m", vec![real(0.0), real(0.0)]),
       op("l", vec![real(10.0), real(10.0)]),
       op("l", vec![real(20.0), real(0.0)]),
       op("l", vec![real(30.0), real(10.0)]),
       op("h", vec![]),
     ];
-    assert!(match_rectangle(&ops).is_none());
+    assert!(match_rectangle(&bad).is_none());
   }
 
   #[test]
-  fn gray_run_collapses_and_restores() {
+  fn gray_and_redundant_state_and_short_numbers() {
     let doc = Document::new();
     let ops = vec![
-      op("cs", vec![Object::Name(b"DeviceRGB".to_vec())]),
-      op("sc", vec![real(0.5), real(0.5), real(0.5)]),
+      op("q", vec![]),
+      op("Q", vec![]),
+      op(
+        "cm",
+        vec![
+          real(1.0),
+          real(0.0),
+          real(0.0),
+          real(1.0),
+          real(0.0),
+          real(0.0),
+        ],
+      ),
+      op("Tf", vec![Object::Name(b"F1".to_vec()), real(12.0)]),
+      op("Tf", vec![Object::Name(b"F1".to_vec()), real(12.0)]),
+      op("rg", vec![real(0.5), real(0.5), real(0.5)]),
+      op("k", vec![real(0.0), real(0.0), real(0.0), real(0.5)]),
       op("re", vec![real(0.0), real(0.0), real(10.0), real(10.0)]),
-      op("f", vec![]),
-      op("cs", vec![Object::Name(b"DeviceRGB".to_vec())]),
-      op("sc", vec![real(0.25), real(0.25), real(0.25)]),
-      op("re", vec![real(0.0), real(0.0), real(10.0), real(10.0)]),
-      op("f", vec![]),
-      // 灰色でない色が来たら色空間を戻す
-      op("sc", vec![real(1.0), real(0.0), real(0.0)]),
       op("f", vec![]),
     ];
     let out = optimize_operations(&doc, &ops, &[None]);
     let names: Vec<&str> = out.iter().map(|o| o.operator.as_str()).collect();
+    assert_eq!(names, ["Tf", "g", "re", "f"]);
     assert_eq!(
-      names,
-      ["cs", "g", "re", "f", "g", "re", "f", "cs", "sc", "f"]
+      shorten_numeric_literals(b"0.5 -0.25 (0.5) /N0.5 g"),
+      b".5 -.25 (0.5) /N0.5 g"
     );
-  }
-
-  #[test]
-  fn jpeg_components_reads_sof() {
-    let mut data = vec![0xff, 0xd8];
-    data.extend([0xff, 0xe0, 0x00, 0x04, 0x00, 0x00]);
-    data.extend([0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03]);
-    data.extend([0u8; 9]);
-    assert_eq!(jpeg_components(&data), Some(3));
+    assert_eq!(number(0.000123456), Object::Real(0.0001235));
+    assert_eq!(number(6.12e-17), Object::Integer(0));
   }
 }

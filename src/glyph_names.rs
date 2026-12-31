@@ -58,6 +58,47 @@ pub(crate) fn standard_name(code: u8) -> &'static str {
     .unwrap_or(".notdef")
 }
 
+/// PDFDocEncoding のコード → Unicode
+pub(crate) fn pdf_doc(code: u8) -> Option<u32> {
+  match code {
+    0x09 | 0x0A | 0x0D | 0x20..=0x7E | 0xA1..=0xFF => Some(code as u32),
+    0x18..=0x1F => packed_u32(PDF_DOC_18_1F, (code - 0x18) as usize),
+    0x80..=0x9E => packed_u32(PDF_DOC_80_9E, (code - 0x80) as usize),
+    0xA0 => Some(0x20AC),
+    _ => None,
+  }
+}
+
+/// MacExpertEncoding のコード → グリフ名
+pub(crate) fn mac_expert_name(code: u8) -> &'static str {
+  for entry in MAC_EXPERT_DATA.split(';') {
+    if let Some((hex, name)) = entry.split_once('=')
+      && u8::from_str_radix(hex, 16) == Ok(code)
+    {
+      return name;
+    }
+  }
+  ".notdef"
+}
+
+const PDF_DOC_18_1F: &str = "02D8 02C7 02C6 02D9 02DD 02DB 02DA 02DC";
+const PDF_DOC_80_9E: &str = "2022 2020 2021 2026 2014 2013 0192 2044 2039 203A 2212 2030 201E 201C 201D 2018 2019 201A 2122 FB01 FB02 0141 0152 0160 0178 017D 0131 0142 0153 0161 017E";
+const MAC_EXPERT_DATA: &str = concat!(
+  "20=space;21=exclamsmall;22=Hungarumlautsmall;23=centoldstyle;24=dollaroldstyle;25=dollarsuperior;26=ampersandsmall;27=Acutesmall;28=parenleftsuperior;29=parenrightsuperior;",
+  "2A=twodotenleader;2B=onedotenleader;2C=comma;2D=hyphen;2E=period;2F=fraction;30=zerooldstyle;31=oneoldstyle;32=twooldstyle;33=threeoldstyle;34=fouroldstyle;35=fiveoldstyle;",
+  "36=sixoldstyle;37=sevenoldstyle;38=eightoldstyle;39=nineoldstyle;3A=colon;3B=semicolon;3D=threequartersemdash;3F=questionsmall;44=Ethsmall;47=onequarter;48=onehalf;",
+  "49=threequarters;4A=oneeighth;4B=threeeighths;4C=fiveeighths;4D=seveneighths;4E=onethird;4F=twothirds;56=ff;57=fi;58=fl;59=ffi;5A=ffl;5B=parenleftinferior;",
+  "5D=parenrightinferior;5E=Circumflexsmall;5F=hypheninferior;60=Gravesmall;61=Asmall;62=Bsmall;63=Csmall;64=Dsmall;65=Esmall;66=Fsmall;67=Gsmall;68=Hsmall;69=Ismall;",
+  "6A=Jsmall;6B=Ksmall;6C=Lsmall;6D=Msmall;6E=Nsmall;6F=Osmall;70=Psmall;71=Qsmall;72=Rsmall;73=Ssmall;74=Tsmall;75=Usmall;76=Vsmall;77=Wsmall;78=Xsmall;79=Ysmall;7A=Zsmall;",
+  "7B=colonmonetary;7C=onefitted;7D=rupiah;7E=Tildesmall;A1=exclamdownsmall;A2=centinferior;A3=Lslashsmall;A5=Scaronsmall;A6=Zcaronsmall;A7=Dieresissmall;A8=Brevesmall;",
+  "A9=Caronsmall;AC=Dotaccentsmall;AF=Macronsmall;B2=figuredash;B3=hyphensuperior;B8=Ogoneksmall;B9=Ringsmall;BA=Cedillasmall;BC=onequarter;BD=onehalf;BE=threequarters;",
+  "BF=questiondownsmall;C0=oneeighth;C1=threeeighths;C2=fiveeighths;C3=seveneighths;C4=onethird;C5=twothirds;D0=zerosuperior;D1=onesuperior;D2=twosuperior;D3=threesuperior;",
+  "D4=foursuperior;D5=fivesuperior;D6=sixsuperior;D7=sevensuperior;D8=eightsuperior;D9=ninesuperior;DA=zeroinferior;DB=oneinferior;DC=twoinferior;DD=threeinferior;",
+  "DE=fourinferior;DF=fiveinferior;E0=sixinferior;E1=seveninferior;E2=eightinferior;E3=nineinferior;E4=centinferior;E5=dollarinferior;E6=periodinferior;E7=commainferior;",
+  "E8=Agravesmall;E9=Aacutesmall;EA=Acircumflexsmall;EB=Atildesmall;EC=Adieresissmall;ED=Aringsmall;EE=AEsmall;EF=Ccedillasmall;F0=Egravesmall;F1=Eacutesmall;",
+  "F2=Ecircumflexsmall;F3=Edieresissmall;F4=Igravesmall;F5=Iacutesmall;F6=Icircumflexsmall;F7=Idieresissmall;F8=Ethsmall;F9=Ntildesmall;FA=Ogravesmall;FB=Oacutesmall;",
+  "FC=Ocircumflexsmall;FD=Otildesmall;FE=Odieresissmall;FF=OEsmall",
+);
 /// post テーブル形式2.0の Macintosh 標準グリフ順
 pub(crate) fn mac_glyph_name(index: usize) -> &'static str {
   MAC_GLYPH_ORDER_DATA

@@ -16,6 +16,8 @@ const USAGE: &str = "\
       --quality N     JPEG品質 1-100
       --dpi N         画像の目標解像度。表示サイズから縮小する (0で縮小なし)
       --no-fonts      フォントのサブセット化をしない
+      --subset-form-fonts
+                      記入フォーム用フォントもサブセット化する (後入力で文字が欠ける場合がある)
       --no-images     画像の再エンコードをしない
       --no-content    描画コマンドの短縮をしない
       --keep-metadata /Metadata を残す
@@ -23,8 +25,11 @@ const USAGE: &str = "\
                       構造ツリーを落とす / 保つ (落とすと読み上げ情報が消える)
       --strip-hinting / --keep-hinting
                       ヒンティングを落とす / 保つ (小さい文字が細くなる場合がある)
-      --gray | --rgb | --cmyk
-                      色変換。画像と描画色が対象 (シェーディングは対象外)
+      --gray | --rgb | --cmyk | --mono
+                      色変換。画像と描画色が対象 (--monoは1bit白黒2値化。シェーディングは対象外)
+      --mono-threshold V
+                      --mono の白黒閾値 0.0-1.0 (既定: 0.5)
+      --mono-dither   --mono の画像2値化に Floyd-Steinberg ディザを使う (既定: 無効)
       --strip-annotations  注釈とフォームを落とす
       --strip-javascript   JavaScriptと危険なアクションを落とす
       --strip-attachments  添付ファイルを落とす
@@ -39,6 +44,7 @@ const USAGE: &str = "\
       --aggressive    透明度グループも畳む (半透明の重なり合成が変わる場合がある)
       --via-gs        インストール済みGhostscriptで再蒸留する (構造や注釈は失われる)
       --analyze       圧縮せずに容量内訳と推奨手段だけ出す
+      --json          --analyze の結果をJSON形式で出力する
       --best          解析で候補を絞って並列試行し最小を採用する (--best=all で5候補すべて)
       --chain C       組み合わせ圧縮 gs,strong / strong,gs (段は standard|strong|redistill|gs)
       --gs-path PATH  Ghostscriptの実行ファイル (既定: 環境変数GYUTTOPDF_GS、次にPATH上のgs/gswin64c)
@@ -46,6 +52,7 @@ const USAGE: &str = "\
       --compat V      PDF版 1.4|1.5|1.6|1.7|2.0 (1.4ではオブジェクトストリームなし)
       --strict        警告になる変換がある場合はエラーで止める
       --allow-larger  出力が入力より大きくてもそのまま書く
+      --password PW   暗号化PDFを開くパスワード (復号して出力するため暗号化と権限制限は外れる)
       --force         署名付きPDFでも処理する (署名は無効になる)
   -V, --version       バージョンを表示
   -h, --help          この説明
@@ -96,19 +103,22 @@ fn apply_preset(o: &mut Opts, name: &str) -> Result<(), String> {
   Ok(())
 }
 
-pub(crate) fn parse_args() -> Result<Opts, String> {
-  let mut o = Opts {
+pub(crate) fn default_opts() -> Opts {
+  Opts {
     input: PathBuf::new(),
     output: None,
     quality: 80,
     dpi: 150.0,
     fonts: true,
+    subset_form_fonts: false,
     images: true,
     content: true,
     keep_metadata: false,
     strip_structure: false,
     strip_hinting: false,
     color: None,
+    mono_threshold: 0.5,
+    mono_dither: false,
     strip_annotations: false,
     strip_javascript: false,
     strip_attachments: false,
@@ -122,6 +132,7 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
     aggressive: false,
     via_gs: false,
     analyze: false,
+    json: false,
     best: false,
     best_all: false,
     chain: None,
@@ -131,9 +142,17 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
     subset: None,
     strict: false,
     allow_larger: false,
+    password: None,
     force: false,
-  };
-  let argv: Vec<String> = std::env::args().skip(1).collect();
+  }
+}
+
+pub(crate) fn parse_args() -> Result<Opts, String> {
+  parse_from(std::env::args().skip(1).collect())
+}
+
+pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
+  let mut o = default_opts();
   // プリセットを先に当て、個別オプションで上書きできるようにする
   let mut i = 0;
   while i < argv.len() {
@@ -198,6 +217,7 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
         o.compat = Some(v);
       }
       "--no-fonts" => o.fonts = false,
+      "--subset-form-fonts" => o.subset_form_fonts = true,
       "--no-images" => o.images = false,
       "--no-content" => o.content = false,
       "--keep-metadata" => o.keep_metadata = true,
@@ -228,6 +248,22 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
       "--cmyk" => {
         seen.push("cmyk");
         o.color = Some(ColorTarget::Cmyk);
+      }
+      "--mono" => {
+        seen.push("mono");
+        o.color = Some(ColorTarget::Mono);
+      }
+      "--mono-threshold" => {
+        seen.push("mono-threshold");
+        o.mono_threshold = args
+          .next()
+          .ok_or("--mono-threshold の引数がない")?
+          .parse()
+          .map_err(|_| "--mono-threshold は 0.0〜1.0 の数値")?;
+      }
+      "--mono-dither" => {
+        seen.push("mono-dither");
+        o.mono_dither = true;
       }
       "--strip-annotations" => {
         seen.push("strip-annotations");
@@ -292,6 +328,7 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
         o.via_gs = true;
       }
       "--analyze" => o.analyze = true,
+      "--json" => o.json = true,
       "--best" => o.best = true,
       "--best=all" => {
         o.best = true;
@@ -305,159 +342,18 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
       }
       "--strict" => o.strict = true,
       "--allow-larger" => o.allow_larger = true,
+      "--password" => {
+        o.password = Some(args.next().ok_or("--password の引数がない")?);
+      }
       "--force" => o.force = true,
       s if s.starts_with('-') && s != "-" => return Err(format!("不明なオプション: {s}")),
       s => positional.push(s.to_string()),
     }
   }
-  validate(&mut o, &seen)?;
+  crate::cli_validate::validate(&mut o, &seen)?;
   if positional.len() != 1 {
     return Err(format!("入力PDFを1つ指定する\n{USAGE}"));
   }
   o.input = PathBuf::from(&positional[0]);
   Ok(o)
-}
-
-fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
-  let has = |f: &str| seen.contains(&f);
-  let colors = ["gray", "rgb", "cmyk"].iter().filter(|f| has(f)).count();
-  if colors > 1 {
-    return Err("--gray / --rgb / --cmyk は1つだけ指定する".into());
-  }
-  for (a, b) in [
-    ("strip-structure", "keep-structure"),
-    ("strip-hinting", "keep-hinting"),
-    ("linearize", "no-linearize"),
-    ("brotli", "no-brotli"),
-    ("inline-forms", "no-inline-forms"),
-  ] {
-    if has(a) && has(b) {
-      return Err(format!("--{a} と --{b} は同時指定できない"));
-    }
-  }
-  if o.gs_path.is_some() && !o.best && o.chain.is_none() && !o.analyze {
-    o.via_gs = true;
-  }
-  if o.analyze {
-    if o.best || o.chain.is_some() || has("via-gs") || o.gs_path.is_some() {
-      return Err(
-        "--analyze は圧縮しないため --best / --chain / --via-gs / --gs-path と併用できない".into(),
-      );
-    }
-    if o.output.is_some() {
-      return Err("--analyze はファイルを出力しないため -o と併用できない".into());
-    }
-  }
-  if let Some(chain) = &o.chain {
-    let stages: Vec<&str> = chain.split(',').collect();
-    if !(2..=4).contains(&stages.len())
-      || stages
-        .iter()
-        .any(|s| !matches!(*s, "standard" | "strong" | "redistill" | "gs"))
-    {
-      return Err(
-        "--chain は gs,strong のように段を2〜4個、standard|strong|redistill|gs で指定する".into(),
-      );
-    }
-    if o.best || has("via-gs") {
-      return Err("--chain は --best / --via-gs と併用できない".into());
-    }
-  }
-  if o.best && has("via-gs") {
-    return Err("--best は内部で gs も試行するため --via-gs と併用できない".into());
-  }
-  if o.best || o.chain.is_some() {
-    if has("preset") || has("quality") || has("dpi") {
-      return Err("--best / --chain は --preset / --quality / --dpi と併用できない".into());
-    }
-    if o.strict {
-      return Err(
-        "--best / --chain は構造ツリー等を落とす候補を含むため --strict と併用できない".into(),
-      );
-    }
-    if o.pdfa || o.subset.is_some() || o.brotli {
-      return Err("--best / --chain は --pdfa / --subset / --brotli と併用できない".into());
-    }
-  }
-  if o.via_gs && !has("pdfa") && o.subset.is_none() {
-    o.pdfa = false;
-  }
-  if o.via_gs && (o.pdfa || o.subset.is_some()) {
-    return Err("--via-gs と --pdfa / --subset は併用できない".into());
-  }
-  if o.via_gs && (o.flatten || o.strip_annotations || o.strip_javascript || o.strip_attachments) {
-    return Err("--via-gs では注釈やJavaScriptの扱いを指定できない (gsの再蒸留に任せる)".into());
-  }
-  if o.aggressive && !o.inline_forms {
-    return Err("--aggressive は Form 展開の指定のため --no-inline-forms とは併用できない".into());
-  }
-  if o.flatten && o.strip_annotations {
-    return Err("--flatten と --strip-annotations は同時指定できない (焼き込むか落とすか)".into());
-  }
-  if !o.dpi.is_finite() || o.dpi < 0.0 {
-    return Err("--dpi は0以上の数値".into());
-  }
-  match o.subset {
-    Some(Subset::PdfA2b) => {
-      o.pdfa = true;
-      o.keep_metadata = true;
-      if matches!(o.compat.as_deref(), Some(v) if v != "1.7") {
-        return Err("pdfa-2b は PDF 1.7 が土台のため --compat は 1.7 か未指定にする".into());
-      }
-    }
-    Some(Subset::PdfX4) => {
-      if matches!(o.color, Some(ColorTarget::Gray | ColorTarget::Rgb)) {
-        return Err("pdfx-4 は CMYK が前提のため --gray / --rgb とは併用できない".into());
-      }
-      o.color = Some(ColorTarget::Cmyk);
-      o.keep_metadata = true;
-      if matches!(o.compat.as_deref(), Some(v) if v != "1.6") {
-        return Err("pdfx-4 は PDF 1.6 が土台のため --compat は 1.6 か未指定にする".into());
-      }
-    }
-    Some(Subset::PdfUa1) => {
-      if o.strip_structure {
-        return Err(
-          "pdfua-1 は構造ツリーが必須のため --strip-structure / strong とは併用できない".into(),
-        );
-      }
-      o.keep_metadata = true;
-      if matches!(o.compat.as_deref(), Some(v) if v != "1.7") {
-        return Err("pdfua-1 は PDF 1.7 が土台のため --compat は 1.7 か未指定にする".into());
-      }
-    }
-    None => {}
-  }
-  if o.pdfa && o.brotli {
-    return Err(
-      "--pdfa / pdfa-2b と --brotli は併用できない (BrotliDecodeはPDF/Aで認められない)".into(),
-    );
-  }
-  if o.subset.is_some() && o.brotli {
-    return Err("--subset と --brotli は併用できない (サブセット規格にBrotliDecodeはない)".into());
-  }
-  if o.brotli {
-    if matches!(o.compat.as_deref(), Some(v) if v != "2.0") {
-      return Err("--brotli は PDF 2.0 拡張のため --compat は 2.0 か未指定にする".into());
-    }
-    match o.target {
-      Target::Acrobat => {
-        return Err(
-          "--target acrobat は BrotliDecode を読めないため --brotli と併用できない".into(),
-        );
-      }
-      Target::PdfJs => {
-        return Err(
-          "--target pdfjs は BrotliDecode をまだ読めないため --brotli と併用できない".into(),
-        );
-      }
-      Target::Pdfium => {
-        return Err(
-          "--target pdfium は BrotliDecode が既定で無効のため --brotli と併用できない".into(),
-        );
-      }
-      Target::Any | Target::Sumatra => {}
-    }
-  }
-  Ok(())
 }

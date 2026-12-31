@@ -525,6 +525,9 @@ pub(crate) fn strip_metadata(doc: &mut Document) -> usize {
   for obj in doc.objects.values_mut() {
     walk(obj, &mut count, 0);
   }
+  if doc.trailer.remove(b"Info").is_some() {
+    count += 1;
+  }
   // ページのサムネイルも落とす
   let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
   for pid in pages {

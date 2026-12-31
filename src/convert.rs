@@ -28,9 +28,7 @@ fn metadata_text(doc: &Document) -> Option<String> {
   let catalog = doc.objects.get(&catalog_id)?.as_dict().ok()?;
   let meta_id = catalog.get(b"Metadata").ok()?.as_reference().ok()?;
   let stream = doc.objects.get(&meta_id)?.as_stream().ok()?;
-  let plain = stream
-    .decompressed_content()
-    .unwrap_or_else(|_| stream.content.clone());
+  let plain = decompress_stream_limited(stream, MAX_STREAM_DECOMPRESSED_BYTES).ok()?;
   Some(String::from_utf8_lossy(&plain).to_string())
 }
 
@@ -61,9 +59,9 @@ pub(crate) fn strip_subset_claims(doc: &mut Document, keep: Option<Subset>) -> u
   else {
     return 0;
   };
-  let plain = stream
-    .decompressed_content()
-    .unwrap_or_else(|_| stream.content.clone());
+  let Ok(plain) = decompress_stream_limited(&stream, MAX_STREAM_DECOMPRESSED_BYTES) else {
+    return 0;
+  };
   let mut text = String::from_utf8_lossy(&plain).to_string();
   let mut removed = 0;
   for (prefix, subset) in [
@@ -142,10 +140,10 @@ pub(crate) fn decode_brotli_input(doc: &mut Document) -> usize {
     if filters.len() != 1 || filters[0] != b"BrotliDecode" {
       continue;
     }
-    let mut plain = Vec::new();
-    if brotli::BrotliDecompress(&mut &stream.content[..], &mut plain).is_err() {
+    let Ok(plain) = decompress_brotli_limited(&stream.content, MAX_STREAM_DECOMPRESSED_BYTES)
+    else {
       continue;
-    }
+    };
     if let Some(s) = doc
       .objects
       .get_mut(&id)
@@ -257,6 +255,11 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
     Some(ColorTarget::Gray) => gs_args.push("-sColorConversionStrategy=Gray".into()),
     Some(ColorTarget::Cmyk) => gs_args.push("-sColorConversionStrategy=CMYK".into()),
     Some(ColorTarget::Rgb) => gs_args.push("-sColorConversionStrategy=RGB".into()),
+    Some(ColorTarget::Mono) => {
+      return Err(
+        "--mono は Ghostscript の色変換へ翻訳できないため --via-gs と併用できない".into(),
+      );
+    }
     None => {}
   }
   if opts.brotli {
@@ -264,6 +267,9 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
   }
   if opts.linearize {
     gs_args.push("-dFastWebView=true".into());
+  }
+  if let Some(pw) = &opts.password {
+    gs_args.push(format!("-sPDFPassword={pw}").into());
   }
   for flag in [
     "-dCompressFonts=true",

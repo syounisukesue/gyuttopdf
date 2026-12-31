@@ -4,6 +4,7 @@ pub(crate) enum ImageKind {
   Gray,
   Rgb,
   Cmyk,
+  Lab([f64; 3], [f64; 4]),
   /// パレット (RGB の並び) と基底のチャンネル数
   Indexed(Vec<u8>, usize),
 }
@@ -40,19 +41,30 @@ pub(crate) fn kind_of_colorspace(doc: &Document, cs: &Object) -> Option<ImageKin
     }
     b"CalGray" => Some(ImageKind::Gray),
     b"CalRGB" => Some(ImageKind::Rgb),
+    b"Lab" => {
+      let (_, p) = deref(doc, arr.get(1)?)?;
+      let pd = dict_of(p)?;
+      let wp = get_numbers(doc, pd, b"WhitePoint", 3)?;
+      let range =
+        get_numbers(doc, pd, b"Range", 4).unwrap_or_else(|| vec![-100.0, 100.0, -100.0, 100.0]);
+      Some(ImageKind::Lab(
+        [wp[0], wp[1], wp[2]],
+        [range[0], range[1], range[2], range[3]],
+      ))
+    }
     b"Indexed" | b"I" => {
       let base = kind_of_colorspace(doc, arr.get(1)?)?;
       let base_channels = match base {
         ImageKind::Gray => 1,
         ImageKind::Rgb => 3,
         ImageKind::Cmyk => 4,
-        ImageKind::Indexed(..) => return None,
+        ImageKind::Lab(..) | ImageKind::Indexed(..) => return None,
       };
       let palette_obj = arr.get(3)?;
       let (_, resolved) = deref(doc, palette_obj)?;
       let palette: Vec<u8> = match resolved {
         Object::String(bytes, _) => bytes.clone(),
-        Object::Stream(s) => s.decompressed_content().ok()?,
+        Object::Stream(s) => decompress_stream_limited(s, 1024 * 1024).ok()?,
         _ => return None,
       };
       Some(ImageKind::Indexed(palette, base_channels))
@@ -75,7 +87,7 @@ pub(crate) fn expand_pixels(
   let pixels = width as usize * height as usize;
   let src_channels = match kind {
     ImageKind::Gray => 1,
-    ImageKind::Rgb => 3,
+    ImageKind::Rgb | ImageKind::Lab(..) => 3,
     ImageKind::Cmyk => 4,
     ImageKind::Indexed(..) => 1,
   };
@@ -117,6 +129,16 @@ pub(crate) fn expand_pixels(
   }
   match kind {
     ImageKind::Gray | ImageKind::Rgb => Some(components),
+    ImageKind::Lab(wp, range) => {
+      let mut rgb = Vec::with_capacity(pixels * 3);
+      for px in components.as_chunks::<3>().0 {
+        let l = px[0] as f64 * (100.0 / 255.0);
+        let a = range[0] + (px[1] as f64 / 255.0) * (range[1] - range[0]);
+        let b = range[2] + (px[2] as f64 / 255.0) * (range[3] - range[2]);
+        rgb.extend_from_slice(&crate::color_extra::lab_to_srgb_u8(l, a, b, *wp));
+      }
+      Some(rgb)
+    }
     ImageKind::Cmyk => {
       let mut rgb = Vec::with_capacity(pixels * 3);
       for cmyk in components.as_chunks::<4>().0 {
@@ -184,8 +206,7 @@ pub(crate) fn strip_to_dct(stream: &Stream, filters: &[Vec<u8>]) -> Result<Vec<u
       Object::Array(params.into_iter().take(pre.len()).collect()),
     );
   }
-  clone
-    .decompressed_content()
+  decompress_stream_limited(&clone, MAX_STREAM_DECOMPRESSED_BYTES)
     .map_err(|e| format!("二重ラップJPEGを剥がせない: {e}"))
 }
 
@@ -216,6 +237,36 @@ pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
     if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
       // 精度1 + 高さ2 + 幅2 の次が成分数
       return data.get(i + 2 + 2 + 5).copied();
+    }
+    i += 2 + len;
+  }
+  None
+}
+
+/// Adobe APP14 (0xEE) マーカーの transform 値 (0=CMYK, 1=YCbCr, 2=YCCK) を返す。
+pub(crate) fn jpeg_adobe_transform(data: &[u8]) -> Option<u8> {
+  if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
+    return None;
+  }
+  let mut i = 2;
+  while i + 4 <= data.len() {
+    if data[i] != 0xff {
+      return None;
+    }
+    let marker = data[i + 1];
+    if marker == 0xda {
+      return None;
+    }
+    if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
+      i += 2;
+      continue;
+    }
+    let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+    if len < 2 || i + 2 + len > data.len() {
+      return None;
+    }
+    if marker == 0xee && len >= 14 && data.get(i + 4..i + 9) == Some(b"Adobe".as_slice()) {
+      return data.get(i + 15).copied();
     }
     i += 2 + len;
   }
@@ -261,7 +312,15 @@ pub(crate) fn resized_smask(
   }
   let mw = get_i64(doc, &stream.dict, b"Width")? as u32;
   let mh = get_i64(doc, &stream.dict, b"Height")? as u32;
-  let raw = stream.decompressed_content().ok()?;
+  if mw == 0
+    || mh == 0
+    || mw > MAX_IMAGE_DIM
+    || mh > MAX_IMAGE_DIM
+    || (mw as u64).saturating_mul(mh as u64) > MAX_IMAGE_PIXELS
+  {
+    return None;
+  }
+  let raw = decompress_stream_limited(&stream, MAX_STREAM_DECOMPRESSED_BYTES).ok()?;
   if raw.len() != mw as usize * mh as usize {
     return None;
   }

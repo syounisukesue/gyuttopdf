@@ -3,7 +3,7 @@ use crate::*;
 
 // ---------- Type2 CharString の走査 ----------
 
-fn subroutine_bias(count: usize) -> i32 {
+pub(crate) fn subroutine_bias(count: usize) -> i32 {
   if count < 1240 {
     107
   } else if count < 33900 {
@@ -13,14 +13,18 @@ fn subroutine_bias(count: usize) -> i32 {
   }
 }
 
-enum Call {
+pub(crate) enum Call {
   Local(usize, std::ops::Range<usize>),
   Global(usize, std::ops::Range<usize>),
 }
 
 /// CharString を走査し、サブルーチン呼び出し (旧番号と数値トークンの位置) を返す。
 /// hintmask / cntrmask のマスクバイトはステム数から長さを求めて読み飛ばす。
-fn scan_charstring(data: &[u8], local_count: usize, global_count: usize) -> Res<Vec<Call>> {
+pub(crate) fn scan_charstring(
+  data: &[u8],
+  local_count: usize,
+  global_count: usize,
+) -> Res<Vec<Call>> {
   let mut calls = Vec::new();
   let mut operands: Vec<(Option<i32>, std::ops::Range<usize>)> = Vec::new();
   let mut stems = 0usize;
@@ -130,7 +134,7 @@ fn scan_charstring(data: &[u8], local_count: usize, global_count: usize) -> Res<
   Ok(calls)
 }
 
-fn encode_t2_int(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn encode_t2_int(out: &mut Vec<u8>, v: i32) {
   match v {
     -107..=107 => out.push((v + 139) as u8),
     108..=1131 => {

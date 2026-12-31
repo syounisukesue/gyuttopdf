@@ -11,6 +11,7 @@ pub(crate) enum ColorTarget {
   Gray,
   Rgb,
   Cmyk,
+  Mono,
 }
 
 /// 元の色空間の種類。Keep は変換しないもの
@@ -50,8 +51,14 @@ fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> [f64; 4] {
 }
 
 /// 色値を対象へ変換する。変換不要なら None。
-fn convert_values(v: &[f64], src: SrcKind, target: ColorTarget) -> Option<Vec<f64>> {
+fn convert_values(
+  v: &[f64],
+  src: SrcKind,
+  target: ColorTarget,
+  mono_threshold: f64,
+) -> Option<Vec<f64>> {
   let clamp = |x: f64| x.clamp(0.0, 1.0);
+  let binarize = |lum: f64| if lum >= mono_threshold { 1.0 } else { 0.0 };
   match (src, target) {
     (SrcKind::Rgb, ColorTarget::Gray) if v.len() == 3 => {
       Some(vec![clamp(luminance(v[0], v[1], v[2]))])
@@ -59,6 +66,14 @@ fn convert_values(v: &[f64], src: SrcKind, target: ColorTarget) -> Option<Vec<f6
     (SrcKind::Cmyk, ColorTarget::Gray) if v.len() == 4 => {
       let [r, g, b] = cmyk_to_rgb(v[0], v[1], v[2], v[3]);
       Some(vec![clamp(luminance(r, g, b))])
+    }
+    (SrcKind::Gray, ColorTarget::Mono) if v.len() == 1 => Some(vec![binarize(clamp(v[0]))]),
+    (SrcKind::Rgb, ColorTarget::Mono) if v.len() == 3 => {
+      Some(vec![binarize(clamp(luminance(v[0], v[1], v[2])))])
+    }
+    (SrcKind::Cmyk, ColorTarget::Mono) if v.len() == 4 => {
+      let [r, g, b] = cmyk_to_rgb(v[0], v[1], v[2], v[3]);
+      Some(vec![binarize(clamp(luminance(r, g, b)))])
     }
     (SrcKind::Cmyk, ColorTarget::Rgb) if v.len() == 4 => Some(
       cmyk_to_rgb(v[0], v[1], v[2], v[3])
@@ -82,7 +97,7 @@ fn convert_values(v: &[f64], src: SrcKind, target: ColorTarget) -> Option<Vec<f6
 
 fn target_space(target: ColorTarget) -> &'static [u8] {
   match target {
-    ColorTarget::Gray => b"DeviceGray",
+    ColorTarget::Gray | ColorTarget::Mono => b"DeviceGray",
     ColorTarget::Rgb => b"DeviceRGB",
     ColorTarget::Cmyk => b"DeviceCMYK",
   }
@@ -90,8 +105,8 @@ fn target_space(target: ColorTarget) -> &'static [u8] {
 
 fn target_op(target: ColorTarget, stroke: bool) -> &'static str {
   match (target, stroke) {
-    (ColorTarget::Gray, false) => "g",
-    (ColorTarget::Gray, true) => "G",
+    (ColorTarget::Gray | ColorTarget::Mono, false) => "g",
+    (ColorTarget::Gray | ColorTarget::Mono, true) => "G",
     (ColorTarget::Rgb, false) => "rg",
     (ColorTarget::Rgb, true) => "RG",
     (ColorTarget::Cmyk, false) => "k",
@@ -181,6 +196,7 @@ fn convert_operations(
   ops: &[Operation],
   resources: Option<&Dictionary>,
   target: ColorTarget,
+  mono_threshold: f64,
 ) -> Vec<Operation> {
   let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
   let mut fill: Option<Side> = None;
@@ -209,7 +225,7 @@ fn convert_operations(
         };
         let v = nums(op);
         let converted = if v.len() == comps {
-          convert_values(&v, kind, target)
+          convert_values(&v, kind, target, mono_threshold)
         } else {
           None
         };
@@ -235,8 +251,9 @@ fn convert_operations(
         let name = op.operands.first().and_then(|o| o.as_name().ok());
         let classified = name.and_then(|n| classify(doc, resources, n));
         // 変換が要る色空間かどうかは、代表値で判定する
-        let convert = classified
-          .is_some_and(|(comps, kind)| convert_values(&vec![0.5; comps], kind, target).is_some());
+        let convert = classified.is_some_and(|(comps, kind)| {
+          convert_values(&vec![0.5; comps], kind, target, mono_threshold).is_some()
+        });
         let side = classified.map(|(comps, kind)| Side {
           comps,
           kind,
@@ -264,7 +281,7 @@ fn convert_operations(
         let has_name = op.operands.iter().any(|o| o.as_name().is_ok());
         let converted = match side {
           Some(s) if s.convert && !has_name && v.len() == s.comps => {
-            convert_values(&v, s.kind, target)
+            convert_values(&v, s.kind, target, mono_threshold)
           }
           _ => None,
         };
@@ -284,6 +301,7 @@ pub(crate) fn convert_colors(
   doc: &mut Document,
   contexts: &[Context],
   target: ColorTarget,
+  mono_threshold: f64,
   stats: &mut Stats,
 ) {
   let mut seen: HashSet<ObjectId> = HashSet::new();
@@ -300,7 +318,7 @@ pub(crate) fn convert_colors(
       skipped += 1;
       continue;
     }
-    let converted = convert_operations(doc, &ops, ctx.resources.as_ref(), target);
+    let converted = convert_operations(doc, &ops, ctx.resources.as_ref(), target, mono_threshold);
     let encoded = Content {
       operations: converted,
     }
@@ -331,7 +349,7 @@ pub(crate) fn convert_colors(
             4 => SrcKind::Cmyk,
             _ => SrcKind::Keep,
           };
-          if let Some(values) = convert_values(&v, kind, target) {
+          if let Some(values) = convert_values(&v, kind, target, mono_threshold) {
             d.set(
               String::from_utf8_lossy(key).into_owned(),
               Object::Array(values.iter().map(|&x| number(x.clamp(0.0, 1.0))).collect()),
@@ -341,6 +359,7 @@ pub(crate) fn convert_colors(
       }
     }
   }
+  crate::color_extra::convert_shadings(doc, target, mono_threshold);
 }
 
 #[cfg(test)]
@@ -362,10 +381,10 @@ mod tests {
   fn cmyk_to_rgb_and_gray() {
     let doc = Document::new();
     let input = ops(&[("k", &[0.0, 1.0, 1.0, 0.0]), ("RG", &[1.0, 0.0, 0.0])]);
-    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb, 0.5);
     assert_eq!(names(&out), ["rg", "RG"]);
     assert_eq!(nums(&out[0]), [1.0, 0.0, 0.0]);
-    let out = convert_operations(&doc, &input, None, ColorTarget::Gray);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Gray, 0.5);
     assert_eq!(names(&out), ["g", "G"]);
   }
 
@@ -373,12 +392,12 @@ mod tests {
   fn rgb_and_gray_to_cmyk() {
     let doc = Document::new();
     let input = ops(&[("rg", &[1.0, 0.0, 0.0]), ("g", &[0.25])]);
-    let out = convert_operations(&doc, &input, None, ColorTarget::Cmyk);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Cmyk, 0.5);
     assert_eq!(names(&out), ["k", "k"]);
     assert_eq!(nums(&out[0]), [0.0, 1.0, 1.0, 0.0]);
     assert_eq!(nums(&out[1]), [0.0, 0.0, 0.0, 0.75]);
     // RGB対象では灰色はそのまま
-    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb, 0.5);
     assert_eq!(names(&out), ["rg", "g"]);
   }
 
@@ -395,12 +414,27 @@ mod tests {
       vec![Object::Name(b"DeviceRGB".to_vec())],
     ));
     input.extend(ops(&[("SC", &[0.0, 0.0, 1.0])]));
-    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Rgb, 0.5);
     assert_eq!(names(&out), ["cs", "rg", "CS", "SC"]);
     assert_eq!(
       out[0].operands[0].as_name().unwrap(),
       b"DeviceRGB".as_slice()
     );
     assert_eq!(nums(&out[1]), [1.0, 0.0, 0.0]);
+  }
+
+  #[test]
+  fn mono_threshold_binarizes_rgb_gray_cmyk() {
+    let doc = Document::new();
+    let input = ops(&[
+      ("rg", &[0.8, 0.8, 0.8]),
+      ("G", &[0.4]),
+      ("k", &[0.0, 0.0, 0.0, 0.2]),
+    ]);
+    let out = convert_operations(&doc, &input, None, ColorTarget::Mono, 0.5);
+    assert_eq!(names(&out), ["g", "G", "g"]);
+    assert_eq!(nums(&out[0]), [1.0]);
+    assert_eq!(nums(&out[1]), [0.0]);
+    assert_eq!(nums(&out[2]), [1.0]);
   }
 }

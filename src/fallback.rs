@@ -18,7 +18,7 @@ pub(crate) fn fallback_collect(
   if !decodable(&filter_names(stream)) {
     return (false, initial_font);
   }
-  let Ok(data) = stream.decompressed_content() else {
+  let Ok(data) = decompress_stream_limited(stream, MAX_STREAM_DECOMPRESSED_BYTES) else {
     return (false, initial_font);
   };
   let fonts = resource_map(doc, ctx.resources.as_ref(), b"Font");
@@ -105,6 +105,10 @@ pub(crate) fn fallback_collect(
           while i + 1 < data.len() {
             if &data[i..i + 2] == b"<<" {
               depth += 1;
+              if depth > MAX_RECURSION_DEPTH {
+                ok = false;
+                break;
+              }
               i += 2;
             } else if &data[i..i + 2] == b">>" {
               depth -= 1;

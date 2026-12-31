@@ -38,7 +38,7 @@ pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize
     };
     if !ops
       .iter()
-      .any(|op| matches!(op.operator.as_str(), "BDC" | "BMC" | "EMC"))
+      .any(|op| matches!(op.operator.as_str(), "BDC" | "BMC" | "EMC" | "DP" | "MP"))
     {
       continue;
     }
@@ -66,6 +66,17 @@ pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize
           } else {
             removed += 1;
           }
+        }
+        "DP" => {
+          let tag = op.operands.first().and_then(|o| o.as_name().ok());
+          if tag == Some(b"OC".as_slice()) {
+            out.push(op);
+          } else {
+            removed += 1;
+          }
+        }
+        "MP" => {
+          removed += 1;
         }
         _ => out.push(op),
       }

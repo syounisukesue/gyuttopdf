@@ -144,7 +144,7 @@ pub(crate) fn strip_hinting_all(doc: &mut Document, stats: &mut Stats) {
     if !stream.dict.has(b"Length1") {
       continue;
     }
-    let Ok(data) = stream.decompressed_content() else {
+    let Ok(data) = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES) else {
       continue;
     };
     let Some(stripped) = strip_hinting(&data) else {

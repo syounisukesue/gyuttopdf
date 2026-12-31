@@ -4,7 +4,7 @@ use crate::*;
 // ColorConversionStrategy 相当。画像は images.rs 側で変換し、ここでは
 // 描画コマンドの色指定と注釈の色を対象の色空間へ寄せる。
 // 変換式は ICC を使わない単純なもので、色の正確さは保証しない。
-// シェーディングやパターンの色は対象外。
+// シェーディングとパターン (タイリング内容流・下地色・シェーディングパターン) も変換する。
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ColorTarget {
@@ -188,6 +188,78 @@ struct Side {
   comps: usize,
   kind: SrcKind,
   convert: bool,
+  pattern: bool,
+}
+
+/// パターン色空間なら下地色空間の成分数と種類を返す。
+/// 下地色が無い /Pattern は (0, Keep)。
+fn classify_pattern(
+  doc: &Document,
+  resources: Option<&Dictionary>,
+  name: &[u8],
+) -> Option<(usize, SrcKind)> {
+  if name == b"Pattern" {
+    return Some((0, SrcKind::Keep));
+  }
+  let cs_dict = resources
+    .and_then(|r| get(doc, r, b"ColorSpace"))
+    .and_then(dict_of)?;
+  let cs = cs_dict.get(name).ok()?;
+  let (_, resolved) = deref(doc, cs)?;
+  let arr = resolved.as_array().ok()?;
+  if arr.first()?.as_name().ok()? != b"Pattern" {
+    return None;
+  }
+  match arr.get(1) {
+    None => Some((0, SrcKind::Keep)),
+    Some(under) => {
+      let uname = under.as_name().ok()?;
+      classify(doc, resources, uname)
+    }
+  }
+}
+
+/// 資源中の [/Pattern 下地色空間] の下地色空間を対象へ書き換える。
+fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_threshold: f64) {
+  let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+  for id in ids {
+    let Some(dict) = doc.objects.get(&id).and_then(dict_of).cloned() else {
+      continue;
+    };
+    let Some(cs) = get(doc, &dict, b"ColorSpace").and_then(dict_of).cloned() else {
+      continue;
+    };
+    let mut new_cs = cs.clone();
+    let mut changed = false;
+    for (name, value) in cs.iter() {
+      let Ok(arr) = value.as_array() else { continue };
+      if arr.first().and_then(|o| o.as_name().ok()) != Some(b"Pattern".as_slice()) {
+        continue;
+      }
+      let Some(under) = arr.get(1).and_then(|o| o.as_name().ok()) else {
+        continue;
+      };
+      let Some((comps, kind)) = classify(doc, None, under) else {
+        continue;
+      };
+      if convert_values(&vec![0.5; comps], kind, target, mono_threshold).is_none() {
+        continue;
+      }
+      new_cs.set(
+        String::from_utf8_lossy(name).into_owned(),
+        Object::Array(vec![
+          Object::Name(b"Pattern".to_vec()),
+          Object::Name(target_space(target).to_vec()),
+        ]),
+      );
+      changed = true;
+    }
+    if changed
+      && let Some(d) = doc.objects.get_mut(&id).and_then(dict_of_mut)
+    {
+      d.set("ColorSpace", Object::Dictionary(new_cs));
+    }
+  }
 }
 
 /// 演算子列の色指定を対象の色空間へ変換する。
@@ -239,6 +311,7 @@ fn convert_operations(
           comps,
           kind,
           convert: did_convert,
+          pattern: false,
         };
         if is_stroke {
           stroke = Some(side);
@@ -249,7 +322,8 @@ fn convert_operations(
       "cs" | "CS" => {
         let is_stroke = op.operator == "CS";
         let name = op.operands.first().and_then(|o| o.as_name().ok());
-        let classified = name.and_then(|n| classify(doc, resources, n));
+        let pattern_cs = name.and_then(|n| classify_pattern(doc, resources, n));
+        let classified = pattern_cs.or_else(|| name.and_then(|n| classify(doc, resources, n)));
         // 変換が要る色空間かどうかは、代表値で判定する
         let convert = classified.is_some_and(|(comps, kind)| {
           convert_values(&vec![0.5; comps], kind, target, mono_threshold).is_some()
@@ -258,13 +332,14 @@ fn convert_operations(
           comps,
           kind,
           convert,
+          pattern: pattern_cs.is_some(),
         });
         if is_stroke {
           stroke = side;
         } else {
           fill = side;
         }
-        if convert {
+        if convert && pattern_cs.is_none() {
           out.push(Operation::new(
             &op.operator,
             vec![Object::Name(target_space(target).to_vec())],
@@ -277,17 +352,23 @@ fn convert_operations(
         let is_stroke = op.operator.starts_with('S');
         let side = if is_stroke { stroke } else { fill };
         let v = nums(op);
-        // パターン名を含む scn は触らない
-        let has_name = op.operands.iter().any(|o| o.as_name().is_ok());
+        let pattern_name = op.operands.iter().find_map(|o| o.as_name().ok());
         let converted = match side {
-          Some(s) if s.convert && !has_name && v.len() == s.comps => {
+          Some(s) if s.convert && v.len() == s.comps && (pattern_name.is_none() || s.pattern) => {
             convert_values(&v, s.kind, target, mono_threshold)
           }
           _ => None,
         };
-        match converted {
-          Some(values) => out.push(color_op(target_op(target, is_stroke), &values)),
-          None => out.push(op.clone()),
+        match (converted, pattern_name) {
+          (Some(values), Some(pname)) => {
+            // パターン色空間では下地色だけを変換し、パターン名は残す
+            let mut operands: Vec<Object> =
+              values.iter().map(|&x| number(x.clamp(0.0, 1.0))).collect();
+            operands.push(Object::Name(pname.to_vec()));
+            out.push(Operation::new(&op.operator, operands));
+          }
+          (Some(values), None) => out.push(color_op(target_op(target, is_stroke), &values)),
+          _ => out.push(op.clone()),
         }
       }
       _ => out.push(op.clone()),
@@ -333,7 +414,7 @@ pub(crate) fn convert_colors(
     }
   }
   if skipped > 0 {
-    stats.notes.push(format!(
+    stats.warnings.push(format!(
       "色変換できないコンテンツストリームが{skipped}件ある (元の色が残る場合がある)"
     ));
   }
@@ -359,12 +440,14 @@ pub(crate) fn convert_colors(
       }
     }
   }
+  rewrite_pattern_colorspaces(doc, target, mono_threshold);
   crate::color_extra::convert_shadings(doc, target, mono_threshold);
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use lopdf::dictionary;
 
   fn ops(list: &[(&str, &[f64])]) -> Vec<Operation> {
     list
@@ -421,6 +504,44 @@ mod tests {
       b"DeviceRGB".as_slice()
     );
     assert_eq!(nums(&out[1]), [1.0, 0.0, 0.0]);
+  }
+
+  #[test]
+  fn pattern_underlying_color_converts_and_keeps_name() {
+    let mut doc = Document::new();
+    let resources = dictionary! {
+      "ColorSpace" => dictionary! {
+        "PCS" => Object::Array(vec![
+          Object::Name(b"Pattern".to_vec()),
+          Object::Name(b"DeviceRGB".to_vec()),
+        ]),
+      },
+    };
+    let input = vec![
+      Operation::new("cs", vec![Object::Name(b"PCS".to_vec())]),
+      Operation::new(
+        "scn",
+        vec![
+          Object::Real(1.0),
+          Object::Real(0.0),
+          Object::Real(0.0),
+          Object::Name(b"P1".to_vec()),
+        ],
+      ),
+    ];
+    let out = convert_operations(&doc, &input, Some(&resources), ColorTarget::Gray, 0.5);
+    assert_eq!(names(&out), ["cs", "scn"]);
+    assert_eq!(out[0].operands[0].as_name().unwrap(), b"PCS".as_slice());
+    assert_eq!(nums(&out[1]), [0.299]);
+    assert_eq!(out[1].operands[1].as_name().unwrap(), b"P1".as_slice());
+    // 資源側の下地色空間も書き換わる
+    let res_id = doc.add_object(resources);
+    let _ = res_id;
+    rewrite_pattern_colorspaces(&mut doc, ColorTarget::Gray, 0.5);
+    let d = doc.objects.get(&res_id).and_then(dict_of).unwrap();
+    let cs = get(&doc, d, b"ColorSpace").and_then(dict_of).unwrap();
+    let arr = cs.get(b"PCS").unwrap().as_array().unwrap();
+    assert_eq!(arr[1].as_name().unwrap(), b"DeviceGray".as_slice());
   }
 
   #[test]

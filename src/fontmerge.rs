@@ -101,7 +101,7 @@ fn collect_entry(doc: &Document, type0: ObjectId) -> Result<Entry, String> {
     .get(&file)
     .and_then(|o| o.as_stream().ok())
     .ok_or("ストリームでない")?;
-  let font_bytes = stream.decompressed_content().map_err(|_| "解凍できない")?;
+  let font_bytes = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| "解凍できない")?;
   let mut old_len = stream.content.len();
   let cid_map = match desc.get(b"CIDToGIDMap") {
     Err(_) => Vec::new(), // Identity (後でグリフ数から作る)
@@ -111,7 +111,7 @@ fn collect_entry(doc: &Document, type0: ObjectId) -> Result<Entry, String> {
         Object::Name(n) if n == b"Identity" => Vec::new(),
         Object::Stream(s) => {
           old_len += s.content.len();
-          let data = s.decompressed_content().map_err(|_| "解凍できない")?;
+          let data = s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| "解凍できない")?;
           data
             .as_chunks::<2>()
             .0

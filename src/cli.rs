@@ -53,6 +53,8 @@ const USAGE: &str = "\
       --strict        警告になる変換がある場合はエラーで止める
       --allow-larger  出力が入力より大きくてもそのまま書く
       --password PW   暗号化PDFを開くパスワード (復号して出力するため暗号化と権限制限は外れる)
+      --password-env NAME
+                      環境変数 NAME からパスワードを読む (--password と同時指定できない)
       --force         署名付きPDFでも処理する (署名は無効になる)
   -V, --version       バージョンを表示
   -h, --help          この説明
@@ -143,6 +145,7 @@ pub(crate) fn default_opts() -> Opts {
     strict: false,
     allow_larger: false,
     password: None,
+    password_env: None,
     force: false,
   }
 }
@@ -343,7 +346,12 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
       "--strict" => o.strict = true,
       "--allow-larger" => o.allow_larger = true,
       "--password" => {
+        seen.push("password");
         o.password = Some(args.next().ok_or("--password の引数がない")?);
+      }
+      "--password-env" => {
+        seen.push("password-env");
+        o.password_env = Some(args.next().ok_or("--password-env の引数がない")?);
       }
       "--force" => o.force = true,
       s if s.starts_with('-') && s != "-" => return Err(format!("不明なオプション: {s}")),

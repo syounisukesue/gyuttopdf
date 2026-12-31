@@ -29,6 +29,7 @@ writer and is produced with qpdf when qpdf is available.
 | `signed.pdf` | Signed PDF | Refusal without `--force` |
 | `javascript-and-attachment.pdf` | Script and embedded file | OpenAction JavaScript and EmbeddedFiles removal |
 | `reused-form-xobject.pdf` | Form XObject used twice | A reused form is kept, not inlined |
+| `cmyk-jpeg.pdf` | CMYK JPEG images | Adobe APP14 transform 0 and 2 both decode to the known red, not cyan |
 | `encrypted-empty-user-password.pdf` | Permission-restricted PDF | Empty user password handling and its warning |
 
 ## Regression cases

@@ -1,6 +1,6 @@
 [package]
 name = "gyuttopdf"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "MIT"
 description = "PDF compression CLI: font subsetting, image re-encoding, content stream shortening, metadata removal"

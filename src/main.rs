@@ -145,6 +145,7 @@ pub(crate) struct Opts {
   pub(crate) strict: bool,
   pub(crate) allow_larger: bool,
   pub(crate) password: Option<String>,
+  pub(crate) password_env: Option<String>,
   pub(crate) force: bool,
 }
 
@@ -180,7 +181,14 @@ pub(crate) fn main() -> ExitCode {
 }
 
 pub(crate) fn run() -> Result<(), String> {
-  let opts = parse_args()?;
+  let mut opts = parse_args()?;
+  if let Some(name) = &opts.password_env {
+    match std::env::var(name) {
+      Ok(v) if !v.is_empty() => opts.password = Some(v),
+      Ok(_) => return Err(format!("--password-env {name}: 環境変数が空である")),
+      Err(_) => return Err(format!("--password-env {name}: 環境変数が設定されていない")),
+    }
+  }
   let input_bytes =
     std::fs::read(&opts.input).map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
   if opts.analyze {
@@ -475,7 +483,15 @@ pub(crate) fn run() -> Result<(), String> {
   }
 
   let mut verify_failed = false;
-  if let Err(reason) = verify_output(&input_snapshot, &out_bytes, opts.flatten, opts.brotli) {
+  if let Err(reason) = verify_output(
+    &input_snapshot,
+    &out_bytes,
+    VerifyOptions {
+      flattened: opts.flatten,
+      strip_annotations: opts.strip_annotations,
+      strip_structure: opts.strip_structure,
+    },
+  ) {
     verify_failed = true;
     stats.warnings.push(format!(
       "出力の自己検証に失敗したため入力をそのまま書く: {reason}"

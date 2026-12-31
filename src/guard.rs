@@ -1,5 +1,4 @@
 use crate::*;
-use std::io::Read;
 
 // 入力PDFの安全検査・巨大/破損PDF向け上限・出力の自己検証。
 // lopdf は空ユーザーパスワードで自動復号して trailer から /Encrypt を消すため、
@@ -11,6 +10,32 @@ pub(crate) const MAX_IMAGE_DIM: u32 = 32_768;
 pub(crate) const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 pub(crate) const MAX_IMAGE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_IMAGE_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+/// 文書全体で展開する累積バイト数の上限。同じストリームを複数回読む処理があるため、
+/// 1ストリーム上限より十分大きく取る。
+pub(crate) const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+static TOTAL_DECOMPRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn reset_decompressed_total() {
+  TOTAL_DECOMPRESSED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn account_decompressed(n: usize) -> Result<(), String> {
+  let total = TOTAL_DECOMPRESSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+  if total > MAX_TOTAL_DECOMPRESSED_BYTES {
+    return Err(format!("文書全体の展開サイズ上限 ({MAX_TOTAL_DECOMPRESSED_BYTES} bytes) を超過"));
+  }
+  Ok(())
+}
+
+fn load_limited(bytes: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
+  let options = lopdf::LoadOptions {
+    password: password.map(str::to_string),
+    max_decompressed_size: Some(MAX_STREAM_DECOMPRESSED_BYTES),
+    ..Default::default()
+  };
+  Document::load_mem_with_options(bytes, options)
+}
 
 fn is_pdf_delim_or_ws(b: u8) -> bool {
   b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b)
@@ -147,16 +172,16 @@ pub(crate) fn load_pdf_checking_encryption(
   bytes: &[u8],
   password: Option<&str>,
 ) -> Result<(Document, Option<String>), String> {
+  reset_decompressed_total();
   let encrypted = input_is_encrypted(bytes);
   if !encrypted {
-    let doc = Document::load_mem(bytes).map_err(|e| format!("PDFを読めない: {e}"))?;
+    let doc = load_limited(bytes, None).map_err(|e| format!("PDFを読めない: {e}"))?;
     return Ok((doc, None));
   }
   let doc = match password {
-    #[allow(deprecated)]
-    Some(pw) => Document::load_mem_with_password(bytes, pw)
+    Some(pw) => load_limited(bytes, Some(pw))
       .map_err(|e| format!("暗号化PDFを復号できない (パスワード誤りまたは未対応方式): {e}"))?,
-    None => Document::load_mem(bytes).map_err(|_| {
+    None => load_limited(bytes, None).map_err(|_| {
       "暗号化PDFはパスワードが必要 (--password で指定するか復号してから渡す)".to_string()
     })?,
   };
@@ -211,39 +236,16 @@ pub(crate) fn decompress_brotli_limited(data: &[u8], max_bytes: usize) -> Result
 }
 
 /// PDF ストリームを上限バイト数以内で展開する。
-/// 単段 FlateDecode (DecodeParms なし) は展開途中で打ち切って OOM を防ぐ。
+/// lopdf の上限付き展開はフィルターの各段と Predictor 適用後に上限を効かせる。
+/// 文書全体の累積展開量もここで数える。
 pub(crate) fn decompress_stream_limited(
   stream: &Stream,
   max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-  let filters = filter_names(stream);
-  if filters.is_empty() {
-    if stream.content.len() > max_bytes {
-      return Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過"));
-    }
-    return Ok(stream.content.clone());
-  }
-  if filters.len() == 1 && filters[0] == b"FlateDecode" && !stream.dict.has(b"DecodeParms") {
-    let dec = flate2::read::ZlibDecoder::new(&stream.content[..]);
-    let mut out = Vec::new();
-    let mut limited = dec.take(max_bytes as u64 + 1);
-    limited
-      .read_to_end(&mut out)
-      .map_err(|e| format!("Flate展開に失敗: {e}"))?;
-    if out.len() > max_bytes {
-      return Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過"));
-    }
-    return Ok(out);
-  }
-  if stream.content.len() > max_bytes {
-    return Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過"));
-  }
   let plain = stream
-    .decompressed_content()
+    .decompressed_content_with_limit(max_bytes)
     .map_err(|e| format!("ストリーム展開に失敗: {e}"))?;
-  if plain.len() > max_bytes {
-    return Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過"));
-  }
+  account_decompressed(plain.len())?;
   Ok(plain)
 }
 
@@ -254,6 +256,129 @@ pub(crate) struct InputSnapshot {
   pub(crate) page_texts: Vec<Option<String>>,
   pub(crate) dangling_refs: usize,
   pub(crate) has_signature: bool,
+  annot_counts: BTreeMap<Vec<u8>, usize>,
+  form_fields: Vec<(String, String)>,
+  image_refs: usize,
+  outline_dests: usize,
+  has_parent_tree: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VerifyOptions {
+  pub(crate) flattened: bool,
+  pub(crate) strip_annotations: bool,
+  pub(crate) strip_structure: bool,
+}
+
+fn annot_counts(doc: &Document) -> BTreeMap<Vec<u8>, usize> {
+  let mut counts = BTreeMap::new();
+  for (_, page_id) in doc.get_pages() {
+    let Some(page) = doc.objects.get(&page_id).and_then(dict_of) else {
+      continue;
+    };
+    let Some(annots) = get(doc, page, b"Annots").and_then(|o| o.as_array().ok()) else {
+      continue;
+    };
+    for item in annots {
+      if let Some(d) = deref(doc, item).and_then(|(_, o)| dict_of(o)) {
+        let subtype = get_name(doc, d, b"Subtype").unwrap_or(b"").to_vec();
+        *counts.entry(subtype).or_insert(0) += 1;
+      }
+    }
+  }
+  counts
+}
+
+fn form_fields(doc: &Document) -> Vec<(String, String)> {
+  fn walk(
+    doc: &Document,
+    obj: &Object,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+    depth: usize,
+  ) {
+    if depth > MAX_RECURSION_DEPTH {
+      return;
+    }
+    let Some((_, resolved)) = deref(doc, obj) else {
+      return;
+    };
+    let Some(d) = dict_of(resolved) else { return };
+    let name = get(doc, d, b"T")
+      .and_then(|o| o.as_str().ok())
+      .map(|b| String::from_utf8_lossy(b).into_owned());
+    let full = match (&name, prefix.is_empty()) {
+      (Some(n), true) => n.clone(),
+      (Some(n), false) => format!("{prefix}.{n}"),
+      _ => prefix.to_string(),
+    };
+    if name.is_some() {
+      let value = match get(doc, d, b"V") {
+        Some(Object::String(b, _)) => String::from_utf8_lossy(b).into_owned(),
+        Some(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
+        Some(other) => format!("{other:?}"),
+        None => String::new(),
+      };
+      out.push((full.clone(), value));
+    }
+    if let Some(kids) = get(doc, d, b"Kids").and_then(|o| o.as_array().ok()) {
+      for kid in kids {
+        walk(doc, kid, &full, out, depth + 1);
+      }
+    }
+  }
+  let mut out = Vec::new();
+  if let Ok(catalog) = doc.catalog()
+    && let Some(acro) = get(doc, catalog, b"AcroForm").and_then(dict_of)
+    && let Some(fields) = get(doc, acro, b"Fields").and_then(|o| o.as_array().ok())
+  {
+    for f in fields {
+      walk(doc, f, "", &mut out, 0);
+    }
+  }
+  out.sort();
+  out
+}
+
+fn image_refs(doc: &Document) -> usize {
+  // 同一画像の統合でオブジェクト数は減るため、資源からの参照数を数える
+  let mut count = 0;
+  for obj in doc.objects.values() {
+    let Some(d) = dict_of(obj) else { continue };
+    let Some(res) = get(doc, d, b"Resources").and_then(dict_of) else {
+      continue;
+    };
+    let Some(xobj) = get(doc, res, b"XObject").and_then(dict_of) else {
+      continue;
+    };
+    for (_, v) in xobj.iter() {
+      if let Some((_, resolved)) = deref(doc, v)
+        && let Ok(stream) = resolved.as_stream()
+        && stream.dict.get(b"Subtype").ok().and_then(|n| n.as_name().ok())
+          == Some(b"Image".as_slice())
+      {
+        count += 1;
+      }
+    }
+  }
+  count
+}
+
+fn outline_dests(doc: &Document) -> usize {
+  doc
+    .objects
+    .values()
+    .filter_map(dict_of)
+    .filter(|d| d.has(b"Dest") || d.has(b"A"))
+    .filter(|d| d.has(b"Title") && d.has(b"Parent"))
+    .count()
+}
+
+fn has_parent_tree(doc: &Document) -> bool {
+  doc.objects.values().filter_map(dict_of).any(|d| {
+    d.get(b"Type").ok().and_then(|o| o.as_name().ok()) == Some(b"StructTreeRoot".as_slice())
+      && d.has(b"ParentTree")
+  })
 }
 
 fn normalize_text(s: &str) -> String {
@@ -319,6 +444,11 @@ pub(crate) fn capture_snapshot(doc: &Document) -> InputSnapshot {
     page_texts,
     dangling_refs: count_dangling_refs(doc),
     has_signature: has_signature(doc),
+    annot_counts: annot_counts(doc),
+    form_fields: form_fields(doc),
+    image_refs: image_refs(doc),
+    outline_dests: outline_dests(doc),
+    has_parent_tree: has_parent_tree(doc),
   }
 }
 
@@ -385,11 +515,11 @@ fn verify_core_structure(doc: &Document, expected_pages: usize) -> Result<(), St
 pub(crate) fn verify_output(
   before: &InputSnapshot,
   out_bytes: &[u8],
-  flattened: bool,
-  uses_brotli: bool,
+  vopts: VerifyOptions,
 ) -> Result<(), String> {
+  let flattened = vopts.flattened;
   let out_doc =
-    Document::load_mem(out_bytes).map_err(|e| format!("出力PDFを再読込できない: {e}"))?;
+    load_limited(out_bytes, None).map_err(|e| format!("出力PDFを再読込できない: {e}"))?;
   verify_core_structure(&out_doc, before.page_count)?;
   let out_dangling = count_dangling_refs(&out_doc);
   if out_dangling > before.dangling_refs {
@@ -398,8 +528,24 @@ pub(crate) fn verify_output(
       before.dangling_refs, out_dangling
     ));
   }
-  if uses_brotli {
-    return Ok(());
+  // 構造不変条件。オプションで正当に減るものは対象から外す
+  if !flattened && !vopts.strip_annotations {
+    let out_annots = annot_counts(&out_doc);
+    if out_annots != before.annot_counts {
+      return Err("注釈の種類ごとの件数が一致しない".into());
+    }
+    if form_fields(&out_doc) != before.form_fields {
+      return Err("フォームのフィールド名または値が一致しない".into());
+    }
+  }
+  if image_refs(&out_doc) < before.image_refs {
+    return Err("画像への参照が減った".into());
+  }
+  if outline_dests(&out_doc) < before.outline_dests {
+    return Err("アウトラインの宛先が減った".into());
+  }
+  if before.has_parent_tree && !vopts.strip_structure && !has_parent_tree(&out_doc) {
+    return Err("構造ツリーの ParentTree が失われた".into());
   }
   let out_pages: Vec<u32> = out_doc.get_pages().keys().copied().collect();
   for (idx, (&page_num, expected)) in out_pages.iter().zip(before.page_texts.iter()).enumerate() {
@@ -430,7 +576,7 @@ pub(crate) fn verify_output(
 /// Ghostscript 再蒸留結果の最小自己検証 (再読込・ページ数・構造整合)。
 pub(crate) fn verify_gs_output(before: &InputSnapshot, out_bytes: &[u8]) -> Result<(), String> {
   let out_doc =
-    Document::load_mem(out_bytes).map_err(|e| format!("gs出力PDFを再読込できない: {e}"))?;
+    load_limited(out_bytes, None).map_err(|e| format!("gs出力PDFを再読込できない: {e}"))?;
   verify_core_structure(&out_doc, before.page_count)
 }
 
@@ -492,6 +638,30 @@ mod tests {
     s.set_plain_content(payload.clone());
     assert!(decompress_stream_limited(&s, 1024).is_err());
 
+    // 複数フィルターでも各段で上限が効く
+    let double = flate(&flate(&payload));
+    let multi = Stream::new(
+      dictionary! { "Filter" => vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"FlateDecode".to_vec())] },
+      double,
+    );
+    assert!(decompress_stream_limited(&multi, 1024).is_err());
+    assert_eq!(decompress_stream_limited(&multi, 8192).unwrap().len(), 4096);
+    // DecodeParms の Predictor 付きでも上限が効く
+    let mut rows = Vec::new();
+    for _ in 0..64 {
+      rows.push(0u8);
+      rows.extend_from_slice(&[b'B'; 64]);
+    }
+    let pred = Stream::new(
+      dictionary! {
+        "Filter" => "FlateDecode",
+        "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 64 },
+      },
+      flate(&rows),
+    );
+    assert!(decompress_stream_limited(&pred, 1024).is_err());
+    assert_eq!(decompress_stream_limited(&pred, 8192).unwrap().len(), 4096);
+
     let br = brotli_compress(&payload);
     assert!(decompress_brotli_limited(&br, 1024).is_err());
     assert_eq!(decompress_brotli_limited(&br, 8192).unwrap().len(), 4096);
@@ -501,10 +671,10 @@ mod tests {
   fn verify_output_accepts_identical_and_rejects_mismatch() {
     let (doc_a, bytes_a) = text_pdf("Hello World");
     let snap = capture_snapshot(&doc_a);
-    assert!(verify_output(&snap, &bytes_a, false, false).is_ok());
+    assert!(verify_output(&snap, &bytes_a, VerifyOptions::default()).is_ok());
 
     let (_, bytes_b) = text_pdf("Changed Text");
-    assert!(verify_output(&snap, &bytes_b, false, false).is_err());
+    assert!(verify_output(&snap, &bytes_b, VerifyOptions::default()).is_err());
 
     let (mut doc_broken, _) = text_pdf("Hello World");
     doc_broken
@@ -513,6 +683,6 @@ mod tests {
       .set("BrokenRef", Object::Reference((9999, 0)));
     let mut broken_bytes = Vec::new();
     doc_broken.save_to(&mut broken_bytes).unwrap();
-    assert!(verify_output(&snap, &broken_bytes, false, false).is_err());
+    assert!(verify_output(&snap, &broken_bytes, VerifyOptions::default()).is_err());
   }
 }

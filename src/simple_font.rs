@@ -357,7 +357,7 @@ pub(crate) fn convert_one_simple_font(
     .objects
     .get(&font_file_id)
     .and_then(|o| o.as_stream().ok())
-    .and_then(|s| s.decompressed_content().ok())
+    .and_then(|s| s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok())
     .ok_or("FontFile2を読めない")?;
   let ttf = parse_ttf(&font_bytes).ok_or("フォントファイルを読めない")?;
 

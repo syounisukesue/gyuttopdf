@@ -13,6 +13,7 @@ skipped with a warning otherwise.
 Usage: python3 generate_fixtures.py [output-directory]
 """
 
+import base64
 import math
 import shutil
 import subprocess
@@ -587,6 +588,52 @@ def reused_form_xobject():
     return pdf.build(catalog, info(pdf, "Synthetic reused form page"))
 
 
+# 8x8 solid red (CMYK 0,255,255,0) JPEGs with known values.
+# Transform 0 stores inverted Adobe CMYK samples; transform 2 stores YCCK.
+# Both must decode to red, not cyan. The bytes are embedded so this
+# script stays standard-library only.
+CMYK_JPEG_TRANSFORM_0 = base64.b64decode(
+    "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwACAQEBAQECAQEBAgICAgIEAwICAgIFBAQDBAYFBgYGBQYGBgcJCAYHCQcGBggLCAkKCgoKCgYICwwLCgwJCgoK/8AAFAgACAAIBEMRAE0RAFkRAEsRAP/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAA4EQwBNAFkASwAAPwD9/K/n/r+f+v38r//Z"
+)
+CMYK_JPEG_TRANSFORM_2 = base64.b64decode(
+    "/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwACAQEBAQECAQEBAgICAgIEAwICAgIFBAQDBAYFBgYGBQYGBgcJCAYHCQcGBggLCAkKCgoKCgYICwwLCgwJCgoK/9sAQwECAgICAgIFAwMFCgcGBwoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoK/8AAFAgACAAIBAERAAIRAQMRAQQRAP/EABUAAQEAAAAAAAAAAAAAAAAAAAgJ/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABUBAQEAAAAAAAAAAAAAAAAAAAgK/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwBmFYn/AF/H/9k="
+)
+
+
+def cmyk_jpeg():
+    pdf = Pdf()
+    f1 = font(pdf)
+    images = []
+    for data in (CMYK_JPEG_TRANSFORM_0, CMYK_JPEG_TRANSFORM_2):
+        images.append(
+            pdf.stream(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 8 "
+                "/ColorSpace /DeviceCMYK /BitsPerComponent 8 "
+                "/Filter /DCTDecode",
+                data,
+                compress=False,
+            )
+        )
+    content = (
+        text_lines(["CMYK JPEG page (synthetic)"])
+        + "\nq 80 0 0 80 56 620 cm /Im1 Do Q"
+        + "\nq 80 0 0 80 160 620 cm /Im2 Do Q\n"
+    )
+    stream = pdf.stream("", content)
+    page = pdf.add(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 595 842] "
+        f"/Contents {stream} 0 R /Resources << /Font << /F1 {f1} 0 R >> "
+        f"/XObject << /Im1 {images[0]} 0 R /Im2 {images[1]} 0 R >> "
+        "/ProcSet [/PDF /Text /ImageC] >> >>"
+    )
+    pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    pdf.objects[page - 1] = pdf.objects[page - 1].replace(
+        b"{pages}", str(pages).encode()
+    )
+    catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    return pdf.build(catalog, info(pdf, "Synthetic CMYK JPEG page"))
+
+
 FIXTURES = {
     "business-document.pdf": business_document,
     "lecture-slides.pdf": lecture_slides,
@@ -602,6 +649,7 @@ FIXTURES = {
     "signed.pdf": signed,
     "javascript-and-attachment.pdf": javascript_and_attachment,
     "reused-form-xobject.pdf": reused_form_xobject,
+    "cmyk-jpeg.pdf": cmyk_jpeg,
     "regression-small-cm.pdf": regression_small_cm,
     "regression-rotate-zero.pdf": regression_rotate_zero,
     "regression-named-colorspace-image.pdf": regression_named_colorspace_image,

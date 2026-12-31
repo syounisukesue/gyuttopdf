@@ -370,3 +370,29 @@ pub(crate) fn encode_jpeg(
   }
   Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cmyk_jpeg_transform_0_and_2_decode_to_known_red() {
+    let bytes = include_bytes!("../tests/fixtures/cmyk-jpeg.pdf");
+    let doc = Document::load_mem(bytes).unwrap();
+    let mut transforms = Vec::new();
+    for obj in doc.objects.values() {
+      let Ok(stream) = obj.as_stream() else { continue };
+      if filter_names(stream).iter().any(|f| f == b"DCTDecode") {
+        transforms.push(jpeg_adobe_transform(&stream.content));
+        let img = image::load_from_memory_with_format(&stream.content, image::ImageFormat::Jpeg)
+          .unwrap()
+          .to_rgb8();
+        let p = img.get_pixel(4, 4);
+        // 既知解は赤。反転を誤るとシアンになる
+        assert!(p[0] > 200 && p[1] < 80 && p[2] < 80, "pixel {p:?}");
+      }
+    }
+    transforms.sort();
+    assert_eq!(transforms, [Some(0), Some(2)]);
+  }
+}

@@ -232,7 +232,7 @@ pub(crate) fn parse_tounicode(
   };
   let (_, resolved) = deref(doc, obj)?;
   let stream = resolved.as_stream().ok()?;
-  let data = stream.decompressed_content().ok()?;
+  let data = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok()?;
   let text = String::from_utf8_lossy(&data);
   let mut map: HashMap<u8, Vec<u32>> = HashMap::new();
   // <XX> <YYYY...> の組と、bfrange の <XX> <YY> <ZZZZ> / [<..> <..>] を拾う

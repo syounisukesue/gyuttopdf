@@ -17,6 +17,9 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
       return Err("--mono-threshold は 0.0〜1.0 の数値".into());
     }
   }
+  if has("password") && has("password-env") {
+    return Err("--password と --password-env は同時指定できない".into());
+  }
   if has("mono-dither") && o.color != Some(ColorTarget::Mono) {
     return Err("--mono-dither は --mono と併用する".into());
   }

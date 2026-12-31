@@ -30,27 +30,15 @@ them starts.
 Each gap states its status: planned fix, accepted limitation, or
 decision pending.
 
-- Pattern color conversion (planned fix): shading color conversion is implemented, but
-  tiling and shading patterns are still left unchanged by `--gray`,
-  `--rgb`, `--cmyk`, and `--mono`.
-- CMYK JPEG (verification task): the code checks the Adobe APP14 transform before converting,
-  but this path has not been confirmed against a real CMYK JPEG file yet.
 - Encrypted PDFs (decided): decryption removes encryption and permission
   restrictions, so it produces a warning and `--strict` stops. This is
-  intended. Passing the password on the command line leaves it in shell
-  history and process listings, and `--best` passes it to child processes
-  the same way. A `--password-env` option is planned.
-- Output self-verification scope (planned fix): with Brotli output the text comparison
-  is skipped, and with `--flatten` only a shortened text is treated as a
-  failure. Missing images, colors, or annotations are not detected.
-- Decompression limits (planned fix, first priority): for multi-filter streams and streams with
-  `DecodeParms`, the size limit is checked after full decompression
-  instead of during it. The cap must apply at each filter stage,
-  including predictor expansion, object streams, and xref streams.
-- `--best` memory use (planned fix): candidates run in parallel child
-  processes, and the image memory budget applies per process, so total
-  memory use grows with the number of candidates. Limiting parallelism
-  for large inputs is planned.
+  intended. `--password-env NAME` reads the password from an environment
+  variable so it stays out of shell history and process listings, and
+  `--best` and `--chain` pass only the variable name to child processes.
+- `--best` memory use (accepted limitation): candidates run in parallel
+  child processes, and the image memory budget applies per process.
+  Parallelism is limited by input size: at most 3 trials at once, 2 above
+  8 MiB of input, and 1 above 32 MiB.
 
 ## Decided against
 

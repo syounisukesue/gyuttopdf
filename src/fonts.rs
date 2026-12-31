@@ -323,7 +323,7 @@ pub(crate) fn subset_fonts(
       .objects
       .get(&file_id)
       .and_then(|o| o.as_stream().ok())
-      .and_then(|s| s.decompressed_content().ok())
+      .and_then(|s| s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok())
     else {
       continue;
     };
@@ -485,7 +485,7 @@ pub(crate) fn font_job(
       match resolved {
         Object::Name(n) if n == b"Identity" => None,
         Object::Stream(s) => {
-          let data = s.decompressed_content().map_err(|_| Some(font_file_id))?;
+          let data = s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| Some(font_file_id))?;
           Some(
             data
               .as_chunks::<2>()

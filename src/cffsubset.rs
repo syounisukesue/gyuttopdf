@@ -285,7 +285,7 @@ pub(crate) fn subset_cff_fonts(
       continue;
     };
     let original_stream_len = stream.content.len();
-    let Some(font_bytes) = stream.decompressed_content().ok() else {
+    let Some(font_bytes) = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok() else {
       stats
         .notes
         .push("CFFフォントを読めないためそのまま残した".into());

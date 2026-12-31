@@ -279,7 +279,7 @@ pub(crate) fn compact_tounicode(doc: &mut Document) -> usize {
     let Some(stream) = doc.objects.get(&id).and_then(|o| o.as_stream().ok()) else {
       continue;
     };
-    let Ok(data) = stream.decompressed_content() else {
+    let Ok(data) = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES) else {
       continue;
     };
     if !data.windows(9).any(|w| w == b"begincmap") {

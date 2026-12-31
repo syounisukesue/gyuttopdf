@@ -152,7 +152,7 @@ fn ensure_metadata(doc: &mut Document, stats: &mut Stats) {
   let existing_xmp = existing_id
     .and_then(|id| doc.objects.get(&id))
     .and_then(|o| o.as_stream().ok())
-    .and_then(|s| s.decompressed_content().ok())
+    .and_then(|s| s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok())
     .and_then(|bytes| String::from_utf8(bytes).ok());
   let xmp = match existing_xmp.as_deref().map(patch_xmp) {
     Some(Some(patched)) => patched,

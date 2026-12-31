@@ -71,13 +71,49 @@ fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
   if opts.subset_form_fonts {
     args.push("--subset-form-fonts".into());
   }
-  if let Some(pw) = &opts.password {
+  if let Some(name) = &opts.password_env {
+    // 子へはパスワードそのものではなく環境変数名を引き継ぐ
+    args.push("--password-env".into());
+    args.push(name.into());
+  } else if let Some(pw) = &opts.password {
     args.push("--password".into());
     args.push(pw.into());
   }
   if opts.force {
     args.push("--force".into());
   }
+}
+
+/// 入力の大きさで同時実行数を制限する。画像メモリ予算はプロセスごとのため、
+/// 大きい入力では並列数を落として合計のメモリ消費を抑える。
+fn parallel_limit(total: usize) -> usize {
+  if total > 32 * 1024 * 1024 {
+    1
+  } else if total > 8 * 1024 * 1024 {
+    2
+  } else {
+    3
+  }
+}
+
+fn run_parallel<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>, limit: usize) -> Vec<T> {
+  let mut results = Vec::new();
+  let mut iter = jobs.into_iter();
+  loop {
+    let chunk: Vec<_> = iter.by_ref().take(limit.max(1)).collect();
+    if chunk.is_empty() {
+      break;
+    }
+    let chunk_results: Vec<T> = std::thread::scope(|scope| {
+      let handles: Vec<_> = chunk.into_iter().map(|job| scope.spawn(job)).collect();
+      handles
+        .into_iter()
+        .map(|h| h.join().unwrap_or_else(|_| panic!("trial thread panicked")))
+        .collect()
+    });
+    results.extend(chunk_results);
+  }
+  results
 }
 
 fn run_child(
@@ -152,37 +188,23 @@ pub(crate) fn run_best(
     a
   };
 
-  // 第1段: standard / strong / gs は独立なので並列に回す。
-  let (std_len, strong_len, gs_len) = std::thread::scope(|scope| {
-    let a = scope.spawn(|| {
+  // 第1段: standard / strong / gs は独立なので並列に回す。同時実行数は入力サイズで制限する。
+  let limit = parallel_limit(total);
+  let jobs: Vec<Box<dyn FnOnce() -> Option<usize> + Send + '_>> = vec![
+    Box::new(|| {
       want_standard
-        .then(|| {
-          run_child(
-            &exe,
-            &preset_args("standard", &opts.input, &std_out),
-            &std_out,
-          )
-        })
+        .then(|| run_child(&exe, &preset_args("standard", &opts.input, &std_out), &std_out))
         .flatten()
-    });
-    let b = scope.spawn(|| {
-      run_child(
-        &exe,
-        &preset_args("strong", &opts.input, &strong_out),
-        &strong_out,
-      )
-    });
-    let c = scope.spawn(|| {
+    }),
+    Box::new(|| run_child(&exe, &preset_args("strong", &opts.input, &strong_out), &strong_out)),
+    Box::new(|| {
       (opts.color != Some(ColorTarget::Mono))
         .then(|| run_child(&exe, &gs_args(&opts.input, &gs_out), &gs_out))
         .flatten()
-    });
-    (
-      a.join().unwrap_or(None),
-      b.join().unwrap_or(None),
-      c.join().unwrap_or(None),
-    )
-  });
+    }),
+  ];
+  let stage1 = run_parallel(jobs, limit);
+  let (std_len, strong_len, gs_len) = (stage1[0], stage1[1], stage1[2]);
 
   let color_note = color_flag(opts.color)
     .map(|f| format!(" {f}"))
@@ -206,29 +228,24 @@ pub(crate) fn run_best(
   }
 
   // 第2段: 両順序の組み合わせも独立なので並列に回す。
-  let (hybrid_len, rev_len) = std::thread::scope(|scope| {
-    let a = scope.spawn(|| {
+  let jobs: Vec<Box<dyn FnOnce() -> Option<usize> + Send + '_>> = vec![
+    Box::new(|| {
       want_hybrid
         .then(|| {
           gs_len.and_then(|_| {
-            run_child(
-              &exe,
-              &preset_args("strong", &gs_out, &hybrid_out),
-              &hybrid_out,
-            )
+            run_child(&exe, &preset_args("strong", &gs_out, &hybrid_out), &hybrid_out)
           })
         })
         .flatten()
-    });
-    let b = scope.spawn(|| {
+    }),
+    Box::new(|| {
       want_rev
-        .then(|| {
-          strong_len.and_then(|_| run_child(&exe, &gs_args(&strong_out, &rev_out), &rev_out))
-        })
+        .then(|| strong_len.and_then(|_| run_child(&exe, &gs_args(&strong_out, &rev_out), &rev_out)))
         .flatten()
-    });
-    (a.join().unwrap_or(None), b.join().unwrap_or(None))
-  });
+    }),
+  ];
+  let stage2 = run_parallel(jobs, limit);
+  let (hybrid_len, rev_len) = (stage2[0], stage2[1]);
   for (label, out, len) in [
     (
       format!("--chain gs,strong{color_note}"),
@@ -336,6 +353,13 @@ pub(crate) fn run_chain(opts: &Opts, output: &std::path::Path, total: usize) -> 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn parallel_limit_scales_with_input_size() {
+    assert_eq!(parallel_limit(1024), 3);
+    assert_eq!(parallel_limit(16 * 1024 * 1024), 2);
+    assert_eq!(parallel_limit(64 * 1024 * 1024), 1);
+  }
 
   #[test]
   fn temp_files_cleaned_on_drop() {

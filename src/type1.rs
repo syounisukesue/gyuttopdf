@@ -354,7 +354,7 @@ fn convert_group(
     .ok_or("FontFile が読めない")?;
   let raw_len = stream.content.len();
   let program = stream
-    .decompressed_content()
+    .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
     .map_err(|_| "FontFile を解凍できない")?;
   let t1 = parse_type1(&program)?;
   // 使用コード→グリフ名。同じ名前が複数コードにあってもコードごとに

@@ -1,7 +1,5 @@
 name: Bug report
 description: Report a wrong result, an error, or a file that does not shrink.
-title: ""
-labels: []
 body:
   - type: markdown
     attributes:

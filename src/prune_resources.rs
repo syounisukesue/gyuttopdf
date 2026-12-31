@@ -60,6 +60,143 @@ fn collect_used_names(ops: &[Operation], used: &mut HashMap<&'static [u8], HashS
   }
 }
 
+// 使用中リソースの辞書が名前で参照する色空間を拾う。
+// 画像辞書の /ColorSpace /CS1 のような参照は演算子に現れないため、
+// ここで拾わないと剪定で色空間が欠ける。
+fn collect_dict_colorspace(
+  doc: &Document,
+  dict: &Dictionary,
+  used: &mut HashMap<&'static [u8], HashSet<Vec<u8>>>,
+) {
+  if let Some(name) = dict.get(b"ColorSpace").ok().and_then(|o| o.as_name().ok()) {
+    used.entry(b"ColorSpace").or_default().insert(name.to_vec());
+  }
+  // シェーディングパターンは /Shading 辞書の中に色空間を持つ
+  if let Some(shading) = get(doc, dict, b"Shading").and_then(dict_of) {
+    collect_dict_colorspace(doc, shading, used);
+  }
+  // 画像の SMask も同じ形で色空間を参照しうる
+  if let Some(smask) = get(doc, dict, b"SMask").and_then(dict_of) {
+    collect_dict_colorspace(doc, smask, used);
+  }
+}
+
+// Resources を持たないストリームは、呼び出し側の資源を継承して描かれる。
+// その内容流が使う名前も使用中として数える。解析できなければ false を返し、
+// 呼び出し側は剪定そのものを見送る。
+fn collect_inherited_stream_names(
+  doc: &Document,
+  stream_id: ObjectId,
+  used: &mut HashMap<&'static [u8], HashSet<Vec<u8>>>,
+) -> bool {
+  let Some(ops) = parse_content(doc, stream_id) else {
+    return false;
+  };
+  if ops.iter().any(|op| op.operator == "BI") {
+    return false;
+  }
+  collect_used_names(&ops, used);
+  true
+}
+
+// ページ内容流の演算子だけでは見えない使用名を、使用中リソースと
+// 注釈の外観ストリームからたどって補う。判断できない形があれば false。
+fn expand_used_names(
+  doc: &Document,
+  page_id: ObjectId,
+  page_res: Option<&Dictionary>,
+  used: &mut HashMap<&'static [u8], HashSet<Vec<u8>>>,
+) -> bool {
+  // 注釈の外観ストリーム。Resources が無ければページ資源を継承する
+  if let Some(page) = doc.objects.get(&page_id).and_then(dict_of)
+    && let Some(annots) = get(doc, page, b"Annots").and_then(|o| o.as_array().ok())
+  {
+    for annot in annots {
+      let Some(annot_dict) = deref(doc, annot).and_then(|(_, o)| dict_of(o)) else {
+        continue;
+      };
+      let Some(ap) = get(doc, annot_dict, b"AP").and_then(dict_of) else {
+        continue;
+      };
+      let mut stack: Vec<&Object> = ap.iter().map(|(_, v)| v).collect();
+      while let Some(obj) = stack.pop() {
+        let Some((id, resolved)) = deref(doc, obj) else {
+          return false;
+        };
+        match resolved {
+          Object::Stream(stream) => {
+            collect_dict_colorspace(doc, &stream.dict, used);
+            if !stream.dict.has(b"Resources") {
+              let Some(id) = id else { return false };
+              if !collect_inherited_stream_names(doc, id, used) {
+                return false;
+              }
+            }
+          }
+          Object::Dictionary(d) => stack.extend(d.iter().map(|(_, v)| v)),
+          _ => {}
+        }
+      }
+    }
+  }
+
+  // 使用中リソースの辞書内参照と、Resources を持たないパターン・Type3 の内容流。
+  // 新しく増えた使用名がさらに参照を連れてくるため、増えなくなるまで繰り返す
+  let mut visited: HashSet<ObjectId> = HashSet::new();
+  loop {
+    let before: usize = used.values().map(|set| set.len()).sum();
+    for category in [b"XObject".as_slice(), b"Pattern", b"Shading", b"Font"] {
+      let entries = resource_map(doc, page_res, category);
+      let names: Vec<Vec<u8>> = used
+        .get(category)
+        .map(|set| set.iter().cloned().collect())
+        .unwrap_or_default();
+      for name in names {
+        let Some(obj) = entries.get(&name) else {
+          continue;
+        };
+        let Some((id, resolved)) = deref(doc, obj) else {
+          return false;
+        };
+        let Some(dict) = dict_of(resolved) else {
+          continue;
+        };
+        collect_dict_colorspace(doc, dict, used);
+        let Some(id) = id else { continue };
+        if !visited.insert(id) {
+          continue;
+        }
+        if category == b"Pattern"
+          && let Object::Stream(stream) = resolved
+          && !stream.dict.has(b"Resources")
+          && !collect_inherited_stream_names(doc, id, used)
+        {
+          return false;
+        }
+        if category == b"Font"
+          && get_name(doc, dict, b"Subtype") == Some(b"Type3".as_slice())
+          && !dict.has(b"Resources")
+        {
+          let Some(charprocs) = get(doc, dict, b"CharProcs").and_then(dict_of) else {
+            return false;
+          };
+          for (_, proc_obj) in charprocs.iter() {
+            let Ok(proc_id) = proc_obj.as_reference() else {
+              return false;
+            };
+            if !collect_inherited_stream_names(doc, proc_id, used) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    if used.values().map(|set| set.len()).sum::<usize>() == before {
+      return true;
+    }
+  }
+}
+
 fn count_ref_occurrences(doc: &Document) -> HashMap<ObjectId, usize> {
   fn walk(obj: &Object, counts: &mut HashMap<ObjectId, usize>, depth: usize) {
     if depth > 16 {
@@ -197,6 +334,9 @@ pub(crate) fn prune_unused_resources_and_defaults(
     if has_inheriting_form {
       continue;
     }
+    if !expand_used_names(doc, *page_id, page_res.as_ref(), &mut used) {
+      continue;
+    }
     match res_target {
       None => {
         if let Some(page) = doc.objects.get_mut(page_id).and_then(dict_of_mut)
@@ -223,15 +363,14 @@ pub(crate) fn prune_unused_resources_and_defaults(
       let Some(d) = dict_of(obj) else { continue };
       let typ = get_name(doc, d, b"Type").map(|n| n.to_vec());
       let sub = get_name(doc, d, b"Subtype").map(|n| n.to_vec());
-      let drop_rotate = typ.as_deref() == Some(b"Page") && get_i64(doc, d, b"Rotate") == Some(0);
+      // Rotate は親 Pages から継承される。明示的な 0 を消すと親の回転が
+      // 効いて表示が変わるため、デフォルト値として扱わない
+      let _ = typ;
       let drop_matrix = sub.as_deref() == Some(b"Form")
         && get_numbers(doc, d, b"Matrix", 6) == Some(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
       let drop_interp = sub.as_deref() == Some(b"Image")
         && get(doc, d, b"Interpolate").and_then(|o| o.as_bool().ok()) == Some(false);
       if let Some(dm) = doc.objects.get_mut(&id).and_then(dict_of_mut) {
-        if drop_rotate && dm.remove(b"Rotate").is_some() {
-          removed += 1;
-        }
         if drop_matrix && dm.remove(b"Matrix").is_some() {
           removed += 1;
         }
@@ -250,7 +389,7 @@ mod tests {
   use lopdf::dictionary;
 
   #[test]
-  fn prunes_unused_font_and_default_rotate() {
+  fn prunes_unused_font_and_keeps_explicit_rotate_zero() {
     let mut doc = Document::with_version("1.7");
     let f1 = doc.add_object(
       dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
@@ -278,9 +417,9 @@ mod tests {
     doc.trailer.set("Root", Object::Reference(cat));
 
     let n = prune_unused_resources_and_defaults(&mut doc, false);
-    assert_eq!(n, 3); // F2 + ProcSet + Rotate 0
+    assert_eq!(n, 2); // F2 + ProcSet。Rotate 0 は親の回転を打ち消すため残す
     let pdict = doc.objects.get(&page).and_then(dict_of).unwrap();
-    assert!(pdict.get(b"Rotate").is_err());
+    assert_eq!(pdict.get(b"Rotate").unwrap().as_i64().unwrap(), 0);
     let fonts = pdict
       .get(b"Resources")
       .unwrap()
@@ -291,5 +430,105 @@ mod tests {
       .as_dict()
       .unwrap();
     assert!(fonts.has(b"F1") && !fonts.has(b"F2"));
+  }
+  #[test]
+  fn keeps_colorspace_named_by_image_dict() {
+    let mut doc = Document::with_version("1.7");
+    let cs = doc.add_object(Object::Array(vec![Object::Name(b"DeviceRGB".to_vec())]));
+    let image = doc.add_object(Stream::new(
+      dictionary! {
+        "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+        "BitsPerComponent" => 8, "ColorSpace" => Object::Name(b"CS1".to_vec()),
+      },
+      vec![0, 0, 0],
+    ));
+    let content = doc.add_object(Stream::new(
+      Dictionary::new(),
+      b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = doc.add_object(dictionary! {
+      "Type" => "Page",
+      "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+      "Contents" => content,
+      "Resources" => dictionary! {
+        "XObject" => dictionary! { "Im1" => image },
+        "ColorSpace" => dictionary! { "CS1" => cs, "CS2" => Object::Name(b"DeviceGray".to_vec()) },
+      },
+    });
+    let pages = doc.add_object(
+      dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 },
+    );
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", Object::Reference(cat));
+
+    prune_unused_resources_and_defaults(&mut doc, false);
+    let spaces = doc
+      .objects
+      .get(&page)
+      .and_then(dict_of)
+      .unwrap()
+      .get(b"Resources")
+      .unwrap()
+      .as_dict()
+      .unwrap()
+      .get(b"ColorSpace")
+      .unwrap()
+      .as_dict()
+      .unwrap();
+    assert!(spaces.has(b"CS1") && !spaces.has(b"CS2"));
+  }
+
+  #[test]
+  fn keeps_font_used_only_by_annotation_appearance() {
+    let mut doc = Document::with_version("1.7");
+    let f1 = doc.add_object(
+      dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+    );
+    let f2 = doc
+      .add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" });
+    // Resources を持たない外観ストリームはページ資源を継承する
+    let appearance = doc.add_object(Stream::new(
+      dictionary! { "Type" => "XObject", "Subtype" => "Form" },
+      b"BT /F2 12 Tf (Note) Tj ET".to_vec(),
+    ));
+    let annot = doc.add_object(dictionary! {
+      "Type" => "Annot", "Subtype" => "Text",
+      "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+      "AP" => dictionary! { "N" => appearance },
+    });
+    let content = doc.add_object(Stream::new(
+      Dictionary::new(),
+      b"BT /F1 12 Tf (Hi) Tj ET".to_vec(),
+    ));
+    let page = doc.add_object(dictionary! {
+      "Type" => "Page",
+      "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+      "Contents" => content,
+      "Annots" => vec![Object::Reference(annot)],
+      "Resources" => dictionary! {
+        "Font" => dictionary! { "F1" => f1, "F2" => f2 },
+      },
+    });
+    let pages = doc.add_object(
+      dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 },
+    );
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", Object::Reference(cat));
+
+    prune_unused_resources_and_defaults(&mut doc, false);
+    let fonts = doc
+      .objects
+      .get(&page)
+      .and_then(dict_of)
+      .unwrap()
+      .get(b"Resources")
+      .unwrap()
+      .as_dict()
+      .unwrap()
+      .get(b"Font")
+      .unwrap()
+      .as_dict()
+      .unwrap();
+    assert!(fonts.has(b"F1") && fonts.has(b"F2"));
   }
 }

@@ -1,6 +1,6 @@
 # gyuttopdf
 
-PDF のファイルサイズを小さくする CLI です（バージョン 0.6.0）。Rust 製の単一バイナリーで、実行環境の追加インストールは要りません。
+PDF のファイルサイズを小さくする CLI です（バージョン 0.11.0、`dev` ブランチ。`main` は 0.6.0 のままです）。Rust 製の単一バイナリーで、実行環境の追加インストールは要りません。
 
 [English](README.md)
 
@@ -10,7 +10,7 @@ Ghostscript はページを解釈して文書を作り直します。gyuttopdf �
 
 ## 実測
 
-実際にどの程度小さくなるかは、ファイルの作り方によって大きく変わります。2026-12-27 に、手元の PDF 5 件、arXiv の Attention 論文、実証用サンプルで測定しました。Ghostscript `/ebook` との比較には Ghostscript 10.08.1 を使いました。表の単位はバイトです。処理時間は測定していません。
+実際にどの程度小さくなるかは、ファイルの作り方によって大きく変わります。バージョン 0.6.0 で 2026-12-27 に、手元の PDF 5 件、arXiv の Attention 論文、実証用サンプルで測定しました。Ghostscript `/ebook` との比較には Ghostscript 10.08.1 を使いました。表の単位はバイトです。処理時間は測定していません。
 
 | PDF | 元 | standard | strong | redistill | gs /ebook |
 |---|---:|---:|---:|---:|---:|
@@ -60,7 +60,7 @@ gyuttopdf --version
 gyuttopdf --help
 ```
 
-変換結果が入力より大きくなる場合は、入力ファイルを変更せずに出力します。`--allow-larger` を指定すると、変換結果を出力します。暗号化された PDF には対応していません。暗号化されたファイルを指定すると、出力ファイルを書き出さず、エラーで終了します。署名付き PDF は処理によって署名が無効になるため、既定では処理せず、エラーで終了します。`--force` を指定した場合に限り処理します。
+変換結果が入力より大きくなる場合は、入力ファイルを変更せずに出力します。`--allow-larger` を指定すると、変換結果を出力します。ユーザーパスワードが空の暗号化 PDF は、警告を出して復号し、処理します。パスワードが必要なファイルでは `--password` を指定してください。出力は暗号化されず、権限制限も外れます。署名付き PDF は処理によって署名が無効になるため、既定では処理せず、エラーで終了します。`--force` を指定した場合に限り処理します。
 
 プリセットは用途に合わせて選んでください。個別オプションを指定した場合は、個別オプションが優先します。
 
@@ -78,10 +78,13 @@ gyuttopdf --help
 - `--quality N` / `--dpi N`: JPEG 品質と画像の目標解像度（dpi は 0 で縮小なし）
 - `--sampling 444|422|420`: JPEG の色差サンプリング（既定 420、print と archive は 444）
 - `--no-fonts` / `--no-images` / `--no-content`: 各処理を止める
+- `--subset-form-fonts`: 記入フォームで使うフォントもサブセット化する（既定では丸ごと残し、後から入力した文字のグリフが不足しないようにします）
 - `--keep-metadata`: `/Metadata` を残す
 - `--strip-structure` / `--keep-structure`: 構造ツリーを除去する／保つ
 - `--strip-hinting` / `--keep-hinting`: TrueType のヒンティングを除去する／保つ
-- `--gray` / `--rgb` / `--cmyk`: 色変換（画像と描画色。シェーディングとパターンは対象外）
+- `--gray` / `--rgb` / `--cmyk` / `--mono`: 色変換（画像と描画色。パターンは対象外。`--mono` は 1 bit の白黒 2 値化）
+- `--mono-threshold V`: `--mono` の輝度の閾値。0.0 から 1.0（既定 0.5）
+- `--mono-dither`: `--mono` の画像変換に Floyd-Steinberg ディザを使う（既定では無効）
 - `--strip-annotations`: 注釈とフォームを除去する
 - `--strip-javascript`: JavaScript と危険なアクションを除去する（リンクは残る）
 - `--strip-attachments`: 添付ファイルを除去する
@@ -96,10 +99,12 @@ gyuttopdf --help
 - `--aggressive`: 透明度グループも平坦化する（半透明の重なり合成が変わる場合がある）
 - `--via-gs`: インストール済み Ghostscript で再蒸留する（構造や注釈は失われる）
 - `--analyze`: 圧縮せずにストリーム内訳・実効 DPI・制約・推奨手段を表示する
+- `--json`: `--analyze` の結果を JSON で表示する（`--analyze` と併用）
 - `--best` / `--best=all`: 解析で候補を絞って（`--best=all` は `standard`、`strong`、`--via-gs`、`--chain gs,strong`、`--chain strong,gs` の 5 候補すべて）並列試行し、最小の結果を採用する（`--gray` 等の色変換も引き継ぐ）
 - `--chain C`: `gs,strong` や `strong,gs` のように多段組み合わせ圧縮を実行する（段は `standard|strong|redistill|gs` から 2～4 段）
 - `--gs-path PATH`: Ghostscript の実行ファイル（既定は環境変数 `GYUTTOPDF_GS`、次に PATH 上の `gs`、Windows では `gswin64c`、`gswin32c` の順）
 - `--strict`: 警告になる変換がある場合はエラーで止める
+- `--password PW`: 暗号化 PDF のパスワード（出力は復号され、暗号化と権限制限は外れます）
 - `--allow-larger`: 出力が入力より大きい場合でも変換結果を書く
 - `--force`: 署名付き PDF でも処理する（署名は無効になる）
 
@@ -123,7 +128,7 @@ gyuttopdf --help
 
 単純フォントは PDF 仕様の simple font で、1 バイトコードで文字を指定するフォントです。Office 系の PDF では CID フォントと単純フォントが同じ FontFile2 を共有している場合があるため、単純フォントを先に Type0 へ変換します。変換しないと、共有されているフォントファイルをサブセット化できません。同じフォントのサブセットが複数ある場合は、グリフの和集合を持つ 1 つのフォントに統合します。Microsoft Print to PDF では DescendantFonts と FontDescriptor が直接辞書として書かれており、間接オブジェクトへ昇格させるまではサブセット化が適用されませんでした。実例として、Microsoft Print to PDF で作られた 748,532 バイトの 2 ページのファイルでは、昇格前は strong でも 672,261 バイトでした。昇格後はフォント 4 件がサブセット化され、strong で 98,032 バイトになりました。
 
-直接埋め込まれた CFF（CIDFontType0）では、使用中のグリフだけを残し、charset と FDSelect を作り直します。埋め込み Type1 フォントは、使用中のグリフだけを残して CFF（Type1C）へ変換します。eexec と CharStrings の復号、Type2 CharString への変換、CFF の構築は、いずれも自前で実装しています。AcroForm のフォントでは ASCII の範囲と既存の入力値だけを残すため、後から日本語を入力するとグリフが不足する場合があります。
+直接埋め込まれた CFF（CIDFontType0）では、使用中のグリフだけを残し、charset と FDSelect を作り直します。埋め込み Type1 フォントは、使用中のグリフだけを残して CFF（Type1C）へ変換します。eexec と CharStrings の復号、Type2 CharString への変換、CFF の構築は、いずれも自前で実装しています。記入可能な AcroForm フィールドで使うフォントは、既定ではサブセット化しません。後から入力した文字のグリフが不足しないようにするためです。`--subset-form-fonts` を指定すると、ASCII の範囲と既存の入力値だけを残してサブセット化します。
 
 1 回だけ使われる Form XObject は、呼び出し側のコンテンツへ展開し、資源名を付け替えます。透明度グループでは、呼び出し側で設定されたアルファを、グループ内部の ExtGState へ掛け直す必要があります。isolated または knockout のグループ、レイヤー、パターン、ソフトマスク、注釈の外観、複数回使われる Form XObject は展開しません。`--aggressive` を指定すると透明度グループも展開しますが、半透明の要素が重なる部分の合成結果が変わる場合があります。
 
@@ -139,9 +144,9 @@ gyuttopdf --help
 
 ## 対応範囲と制限事項
 
-暗号化された PDF には対応していません。暗号化されたファイルを指定すると、出力ファイルを書き出さず、エラーで終了します。署名付き PDF は `--force` を指定した場合に限り処理し、署名は無効になります。
+署名付き PDF は `--force` を指定した場合に限り処理し、署名は無効になります。
 
-JPEG 2000、JBIG2、CCITT の画像、CMYK の JPEG、Lab の画像は変換せずに保持します。PDF の版を下げる変換でも保持し、その旨を警告に表示します。WebP、AVIF、JPEG XL は PDF の仕様に含まれていないため使用しません。MacExpertEncoding または PDFDocEncoding の単純フォントと、グリフを特定できないコードを含むフォントは変換せず、共有する FontFile2 も変更しません。CID-keyed ではない CFF と、定義済みの charset を持つ CFF はサブセット化しません。
+JPEG 2000、JBIG2、CCITT の画像は変換せずに保持します。PDF の版を下げる変換でも保持し、その旨を警告に表示します。WebP、AVIF、JPEG XL は PDF の仕様に含まれていないため使用しません。グリフを特定できないコードを含むフォントは変換せず、共有する FontFile2 も変更しません。パターンの色変換は実装しておらず、`--gray`、`--rgb`、`--cmyk`、`--mono` でもパターンは変更しません。
 
 PDF/A、PDF/X、PDF/UA については、形式の整形と注記の表示までを行い、適合は保証しません。PDF/X と PDF/UA では色と構造の保持が中心であり、出力インテントやタグ付けの検証は行いません。
 
@@ -161,9 +166,11 @@ zopfli は使用していません。この文書の測定対象では効果を�
 - `flate2` 1.2.0（MIT OR Apache-2.0）
 - `jpeg-encoder` 0.7.1（(MIT OR Apache-2.0) AND IJG）
 - `brotli` 9.1.6（BSD-3-Clause AND MIT）
+- `serde` 1.0.230（MIT OR Apache-2.0）
+- `serde_json` 1.0.158（MIT OR Apache-2.0）
 
-推移的依存 117 件についても確認し、GPL または AGPL の適用を強制するものはありませんでした。`r-efi` は MIT、Apache-2.0、LGPL-2.1-or-later のいずれかを選択でき、MIT を選択できます。Ghostscript（AGPLv3）は同梱しておらず、そのコードも使用していません。グリフ名の表は Adobe Glyph List（BSD ライセンス）から生成しました。
+推移的依存についても確認し、GPL または AGPL の適用を強制するものはありませんでした。`r-efi` は MIT、Apache-2.0、LGPL-2.1-or-later のいずれかを選択でき、MIT を選択できます。Ghostscript（AGPLv3）は同梱しておらず、そのコードも使用していません。グリフ名の表は Adobe Glyph List（BSD ライセンス）から生成しました。
 
 ## 開発
 
-ソースファイルは、`cargo fmt` の適用後に 1 ファイル 550 行以内となるよう分割しています。`cargo clippy --release --all-targets -- -D warnings` と `cargo test --release` はいずれも通過しています。
+ソースファイルは、`cargo fmt` の適用後に 1 ファイル 550 行以内となるよう分割しています。`cargo clippy --release --all-targets -- -D warnings` と `cargo test --release` はいずれも通過しています。貢献の方法は [CONTRIBUTING.md](CONTRIBUTING.md)、予定と既知の不足は [ROADMAP.md](ROADMAP.md) を参照してください。

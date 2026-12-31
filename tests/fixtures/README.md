@@ -27,13 +27,15 @@ writer and is produced with qpdf when qpdf is available.
 | `annotations.pdf` | Annotated page | Appearance stream inheriting page resources |
 | `structured.pdf` | Tagged PDF | Structure tree, MCID marked content in a Form |
 | `signed.pdf` | Signed PDF | Refusal without `--force` |
+| `javascript-and-attachment.pdf` | Script and embedded file | OpenAction JavaScript and EmbeddedFiles removal |
+| `reused-form-xobject.pdf` | Form XObject used twice | A reused form is kept, not inlined |
 | `encrypted-empty-user-password.pdf` | Permission-restricted PDF | Empty user password handling and its warning |
 
 ## Regression cases
 
 | File | Case |
 |---|---|
-| `regression-small-cm.pdf` | A very small `cm` matrix must not round to zero |
+| `regression-small-cm.pdf` | A small `cm` matrix must not round to zero |
 | `regression-rotate-zero.pdf` | Page `/Rotate 0` under a rotated parent `Pages` node |
 | `regression-named-colorspace-image.pdf` | Image dictionary naming its color space, `/ColorSpace /CS1` |
 | `regression-pattern-content.pdf` | Tiling pattern without its own `Resources` |
@@ -41,7 +43,7 @@ writer and is produced with qpdf when qpdf is available.
 
 ## Checking a change
 
-Run the unit tests and the linter first:
+Run the unit tests and the linter first.
 
 ```
 cargo test --release

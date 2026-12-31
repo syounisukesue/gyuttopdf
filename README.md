@@ -1,6 +1,6 @@
 # gyuttopdf
 
-gyuttopdf is a command-line tool that reduces the size of PDF files (version 0.6.0). It is a single Rust binary and needs no additional runtime.
+gyuttopdf is a command-line tool that reduces the size of PDF files (version 0.11.0 on the `dev` branch, while `main` remains at 0.6.0). It is a single Rust binary and needs no additional runtime.
 
 [日本語](README.ja.md)
 
@@ -10,7 +10,7 @@ Ghostscript interprets each page and rebuilds the document. gyuttopdf keeps the 
 
 ## Measurements
 
-How much smaller a file becomes depends considerably on how it was produced. The following measurements were taken on 2026-12-27 using five local PDF files, the arXiv Attention paper, and a synthetic sample. Ghostscript 10.08.1 was used for the `/ebook` comparison. All sizes are in bytes. Processing time was not measured.
+How much smaller a file becomes depends considerably on how it was produced. The following measurements were taken with version 0.6.0 on 2026-12-27 using five local PDF files, the arXiv Attention paper, and a synthetic sample. Ghostscript 10.08.1 was used for the `/ebook` comparison. All sizes are in bytes. Processing time was not measured.
 
 | PDF | Original | standard | strong | redistill | gs /ebook |
 |---|---:|---:|---:|---:|---:|
@@ -60,7 +60,9 @@ gyuttopdf --version
 gyuttopdf --help
 ```
 
-If the converted output is larger than the input, gyuttopdf writes the input file without modification. Specifying `--allow-larger` writes the converted output instead. Encrypted PDF files are not supported. gyuttopdf exits with an error and writes no output for an encrypted file. Signed PDF files are not processed by default and the program exits with an error, because processing invalidates the signature. They are processed only when `--force` is specified.
+If the converted output is larger than the input, gyuttopdf writes the input file without modification. Specifying `--allow-larger` writes the converted output instead. An encrypted PDF file with an empty user password is decrypted and processed with a warning. For a file that needs a password, specify `--password`. The output is not encrypted, and permission restrictions are removed.
+
+Signed PDF files are not processed by default and the program exits with an error, because processing invalidates the signature. They are processed only when `--force` is specified.
 
 Choose a preset according to the intended use. Individual options take precedence over preset values.
 
@@ -78,10 +80,13 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--quality N` / `--dpi N`: JPEG quality and target image resolution (0 dpi means no downscaling)
 - `--sampling 444|422|420`: JPEG chroma subsampling (default 420, print and archive use 444)
 - `--no-fonts` / `--no-images` / `--no-content`: disable each stage
+- `--subset-form-fonts`: also subset fonts used by fillable form fields (by default they are kept whole, so text entered later does not lack glyphs)
 - `--keep-metadata`: keep `/Metadata`
 - `--strip-structure` / `--keep-structure`: drop or keep the structure tree
 - `--strip-hinting` / `--keep-hinting`: drop or keep TrueType hinting
-- `--gray` / `--rgb` / `--cmyk`: color conversion for images and drawing colors (shadings and patterns are not converted)
+- `--gray` / `--rgb` / `--cmyk` / `--mono`: color conversion for images and drawing colors (patterns are not converted; `--mono` converts to 1-bit black and white)
+- `--mono-threshold V`: luminance threshold for `--mono`, from 0.0 to 1.0 (default 0.5)
+- `--mono-dither`: use Floyd-Steinberg dithering for `--mono` image conversion (off by default)
 - `--strip-annotations`: drop annotations and forms
 - `--strip-javascript`: drop JavaScript and dangerous actions (links stay)
 - `--strip-attachments`: drop embedded files
@@ -96,10 +101,12 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--aggressive`: also flatten transparency groups (compositing of overlapping translucent elements may change)
 - `--via-gs`: redistill with an installed Ghostscript (structure and annotations are lost)
 - `--analyze`: report the stream breakdown, effective image DPI, constraints, and a recommendation without compressing
+- `--json`: print the `--analyze` result as JSON (only with `--analyze`)
 - `--best` / `--best=all`: narrow the candidates by analysis (or try all five candidates, `standard`, `strong`, `--via-gs`, `--chain gs,strong`, and `--chain strong,gs`, with `--best=all`), run them in parallel, and keep the smallest result (color conversion options carry over)
 - `--chain C`: run stages in sequence, such as `gs,strong` or `strong,gs` (two to four stages chosen from `standard|strong|redistill|gs`)
 - `--gs-path PATH`: Ghostscript executable (default: the `GYUTTOPDF_GS` environment variable, then `gs` on PATH, then `gswin64c` and `gswin32c` on Windows)
 - `--strict`: stop with an error when a conversion would lose information
+- `--password PW`: password for an encrypted PDF file (the output is decrypted, so encryption and permission restrictions are removed)
 - `--allow-larger`: write the output even when it is larger than the input
 - `--force`: process signed PDFs anyway (the signature becomes invalid)
 
@@ -123,7 +130,7 @@ Font subsetting accounts for most of the reduction. For embedded TrueType fonts 
 
 Simple fonts require additional handling because PDF files produced by Office applications may share one FontFile2 between a CID font and a simple font. gyuttopdf therefore converts the simple font to Type0 first. Without this conversion, the shared font file cannot be subset. When several subsets of the same font exist, they are merged into one font containing the union of their glyphs. Microsoft Print to PDF writes DescendantFonts and FontDescriptor as direct dictionaries rather than indirect objects, and subsetting was not applied at all until these dictionaries were promoted to indirect objects. In one measured case, a two-page file of 748,532 bytes produced by Microsoft Print to PDF was 672,261 bytes with the strong preset before this promotion was implemented. Afterward, all four fonts were subset and the strong output was 98,032 bytes.
 
-For raw CFF fonts (CIDFontType0), only the glyphs in use are retained, and the charset and FDSelect are rebuilt. Embedded Type1 fonts are converted to CFF (Type1C) with only the glyphs in use. Decryption of eexec and CharStrings, conversion to Type2 CharStrings, and construction of the CFF data are all implemented in this tool. For AcroForm fonts, only the ASCII range and the values already present in the fields are retained, so Japanese text entered into a form afterward may lack the necessary glyphs.
+For raw CFF fonts (CIDFontType0), only the glyphs in use are retained, and the charset and FDSelect are rebuilt. Embedded Type1 fonts are converted to CFF (Type1C) with only the glyphs in use. Decryption of eexec and CharStrings, conversion to Type2 CharStrings, and construction of the CFF data are all implemented in this tool. Fonts used by fillable AcroForm fields are not subset by default, so text entered later does not lack glyphs. Specifying `--subset-form-fonts` subsets them as well, retaining only the ASCII range and the values already present in the fields.
 
 Form XObjects used exactly once are expanded into the calling content stream, with resource names remapped. For transparency groups, the alpha value set by the caller must be multiplied into the ExtGState entries inside the group. Isolated and knockout groups, layers, patterns, soft masks, annotation appearances, and Form XObjects used more than once are not expanded. Specifying `--aggressive` expands transparency groups as well, but the compositing of overlapping translucent elements may change.
 
@@ -143,9 +150,9 @@ The following two operations are performed only when explicitly specified. `--st
 
 ## Limits
 
-Encrypted PDF files are not supported. gyuttopdf exits with an error and writes no output for an encrypted file. Signed PDF files are processed only when `--force` is specified, and the signature becomes invalid.
+Signed PDF files are processed only when `--force` is specified, and the signature becomes invalid.
 
-JPEG 2000, JBIG2, and CCITT images, CMYK JPEG images, and Lab images are preserved without conversion. They are also preserved when converting to an older PDF version, and a warning is displayed. WebP, AVIF, and JPEG XL are not part of the PDF specification and are not used. Simple fonts using MacExpertEncoding or PDFDocEncoding, and fonts containing codes that cannot be mapped to glyphs, are not converted, and any FontFile2 shared with them is left unchanged. CFF fonts that are not CID-keyed, and those with a predefined charset, are not subset.
+JPEG 2000, JBIG2, and CCITT images are preserved without conversion. They are also preserved when converting to an older PDF version, and a warning is displayed. WebP, AVIF, and JPEG XL are not part of the PDF specification and are not used. Fonts containing codes that cannot be mapped to glyphs are not converted, and any FontFile2 shared with them is left unchanged. Pattern color conversion is not implemented; patterns are left unchanged by `--gray`, `--rgb`, `--cmyk`, and `--mono`.
 
 For PDF/A, PDF/X, and PDF/UA, gyuttopdf only shapes the file format and displays notes; it does not guarantee conformance. PDF/X and PDF/UA handling consists mainly of preserving color and structure. Output intents and tagging are not validated.
 
@@ -165,9 +172,11 @@ Use and redistribution are subject to the MIT license. Its direct dependencies, 
 - `flate2` 1.2.0: MIT OR Apache-2.0
 - `jpeg-encoder` 0.7.1: (MIT OR Apache-2.0) AND IJG
 - `brotli` 9.1.6: BSD-3-Clause AND MIT
+- `serde` 1.0.230: MIT OR Apache-2.0
+- `serde_json` 1.0.158: MIT OR Apache-2.0
 
-All 117 transitive dependencies were also checked, and none of them requires the application of GPL or AGPL. `r-efi` allows a choice among MIT, Apache-2.0, and LGPL-2.1-or-later, so MIT can be selected. Ghostscript (AGPLv3) is not bundled, and none of its code is used. The glyph name table was generated from the Adobe Glyph List, which is under the BSD license.
+The transitive dependencies were also checked, and none of them requires the application of GPL or AGPL. `r-efi` allows a choice among MIT, Apache-2.0, and LGPL-2.1-or-later, so MIT can be selected. Ghostscript (AGPLv3) is not bundled, and none of its code is used. The glyph name table was generated from the Adobe Glyph List, which is under the BSD license.
 
 ## Development
 
-Source files are divided so that each file is no more than 550 lines after `cargo fmt` is applied. Both `cargo clippy --release --all-targets -- -D warnings` and `cargo test --release` pass.
+Source files are divided so that each file is no more than 550 lines after `cargo fmt` is applied. Both `cargo clippy --release --all-targets -- -D warnings` and `cargo test --release` pass. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute and [ROADMAP.md](ROADMAP.md) for planned work and known gaps.

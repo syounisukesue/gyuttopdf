@@ -65,10 +65,10 @@ them starts.
   can need shaping, which conflicts with keeping form fonts intact.
 - Flattening optional content layers, and removing hidden layers or
   invisible text. The information loss is large.
-- Visual quality checks by rendering. This adds a rendering dependency;
-  verification belongs in tests instead.
+- Visual quality checks by rendering. This adds a rendering dependency. Verification belongs in maintainer
+  testing instead.
 - Quality-constrained candidate selection for `--best`. The selection
   criterion is size, and that is stated in the warning.
 - Conformance verification for PDF/A, PDF/X, and PDF/UA. The tool shapes
-  output toward these subsets and says so; it does not guarantee
+  output toward these subsets and says so. It does not guarantee
   conformance.

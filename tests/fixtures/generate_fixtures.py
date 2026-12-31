@@ -531,6 +531,62 @@ def regression_inline_javascript_next():
     return pdf.build(catalog, info(pdf, "Synthetic inline action page"))
 
 
+def javascript_and_attachment():
+    pdf = Pdf()
+    f1 = font(pdf)
+    stream = pdf.stream("", text_lines(["Script page (synthetic)"] + LOREM))
+    embedded = pdf.stream(
+        "/Type /EmbeddedFile /Params << /Size 24 >>",
+        "synthetic attachment text\n",
+    )
+    filespec = pdf.add(
+        f"<< /Type /Filespec /F (synthetic-note.txt) /EF << /F {embedded} 0 R >> >>"
+    )
+    page = pdf.add(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 595 842] "
+        f"/Contents {stream} 0 R "
+        f"/Resources << /Font << /F1 {f1} 0 R >> /ProcSet [/PDF /Text] >> >>"
+    )
+    pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    pdf.objects[page - 1] = pdf.objects[page - 1].replace(
+        b"{pages}", str(pages).encode()
+    )
+    catalog = pdf.add(
+        f"<< /Type /Catalog /Pages {pages} 0 R "
+        "/OpenAction << /S /JavaScript /JS (app.alert\\('synthetic'\\)) >> "
+        f"/Names << /EmbeddedFiles << /Names [(synthetic-note.txt) "
+        f"{filespec} 0 R] >> >> >>"
+    )
+    return pdf.build(catalog, info(pdf, "Synthetic script and attachment page"))
+
+
+def reused_form_xobject():
+    pdf = Pdf()
+    f1 = font(pdf)
+    form = pdf.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 40] "
+        f"/Resources << /Font << /F1 {f1} 0 R >> /ProcSet [/PDF /Text] >>",
+        "0.2 0.4 0.8 rg 0 0 200 40 re f BT /F1 12 Tf 8 16 Td (reused form) Tj ET",
+    )
+    content = (
+        text_lines(["Form page (synthetic)"])
+        + "\nq 1 0 0 1 56 620 cm /Fm1 Do Q"
+        + "\nq 1 0 0 1 56 560 cm /Fm1 Do Q\n"
+    )
+    stream = pdf.stream("", content)
+    page = pdf.add(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 595 842] "
+        f"/Contents {stream} 0 R /Resources << /Font << /F1 {f1} 0 R >> "
+        f"/XObject << /Fm1 {form} 0 R >> /ProcSet [/PDF /Text] >> >>"
+    )
+    pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    pdf.objects[page - 1] = pdf.objects[page - 1].replace(
+        b"{pages}", str(pages).encode()
+    )
+    catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    return pdf.build(catalog, info(pdf, "Synthetic reused form page"))
+
+
 FIXTURES = {
     "business-document.pdf": business_document,
     "lecture-slides.pdf": lecture_slides,
@@ -544,6 +600,8 @@ FIXTURES = {
     "annotations.pdf": annotations,
     "structured.pdf": structured,
     "signed.pdf": signed,
+    "javascript-and-attachment.pdf": javascript_and_attachment,
+    "reused-form-xobject.pdf": reused_form_xobject,
     "regression-small-cm.pdf": regression_small_cm,
     "regression-rotate-zero.pdf": regression_rotate_zero,
     "regression-named-colorspace-image.pdf": regression_named_colorspace_image,

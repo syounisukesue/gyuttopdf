@@ -229,7 +229,10 @@ pub(crate) fn decompress_brotli_limited(data: &[u8], max_bytes: usize) -> Result
   };
   let mut cursor = data;
   match brotli::BrotliDecompress(&mut cursor, &mut writer) {
-    Ok(()) => Ok(writer.buf),
+    Ok(()) => {
+      account_decompressed(writer.buf.len())?;
+      Ok(writer.buf)
+    }
     Err(_) if writer.exceeded => Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過")),
     Err(e) => Err(format!("Brotli展開に失敗: {e}")),
   }

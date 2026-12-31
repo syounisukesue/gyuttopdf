@@ -96,6 +96,8 @@ fn parallel_limit(total: usize) -> usize {
   }
 }
 
+type TrialJob<'a> = Box<dyn FnOnce() -> (usize, Option<usize>) + Send + 'a>;
+
 fn run_parallel<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>, limit: usize) -> Vec<T> {
   let mut results = Vec::new();
   let mut iter = jobs.into_iter();
@@ -190,20 +192,23 @@ pub(crate) fn run_best(
 
   // 第1段: standard / strong / gs は独立なので並列に回す。同時実行数は入力サイズで制限する。
   let limit = parallel_limit(total);
-  let jobs: Vec<Box<dyn FnOnce() -> Option<usize> + Send + '_>> = vec![
-    Box::new(|| {
-      want_standard
-        .then(|| run_child(&exe, &preset_args("standard", &opts.input, &std_out), &std_out))
-        .flatten()
-    }),
-    Box::new(|| run_child(&exe, &preset_args("strong", &opts.input, &strong_out), &strong_out)),
-    Box::new(|| {
-      (opts.color != Some(ColorTarget::Mono))
-        .then(|| run_child(&exe, &gs_args(&opts.input, &gs_out), &gs_out))
-        .flatten()
-    }),
-  ];
-  let stage1 = run_parallel(jobs, limit);
+  // 試さない候補はジョブに入れない。並列数の枠を空ジョブで消費しないため
+  let mut jobs: Vec<TrialJob<'_>> = Vec::new();
+  if want_standard {
+    jobs.push(Box::new(|| {
+      (0, run_child(&exe, &preset_args("standard", &opts.input, &std_out), &std_out))
+    }));
+  }
+  jobs.push(Box::new(|| {
+    (1, run_child(&exe, &preset_args("strong", &opts.input, &strong_out), &strong_out))
+  }));
+  if opts.color != Some(ColorTarget::Mono) {
+    jobs.push(Box::new(|| (2, run_child(&exe, &gs_args(&opts.input, &gs_out), &gs_out))));
+  }
+  let mut stage1: [Option<usize>; 3] = [None, None, None];
+  for (idx, len) in run_parallel(jobs, limit) {
+    stage1[idx] = len;
+  }
   let (std_len, strong_len, gs_len) = (stage1[0], stage1[1], stage1[2]);
 
   let color_note = color_flag(opts.color)

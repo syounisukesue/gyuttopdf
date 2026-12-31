@@ -232,14 +232,16 @@ fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_thr
     let mut new_cs = cs.clone();
     let mut changed = false;
     for (name, value) in cs.iter() {
-      let Ok(arr) = value.as_array() else { continue };
+      // 間接参照の [/Pattern 下地色空間] も対象にする
+      let Some((_, resolved)) = deref(doc, value) else { continue };
+      let Ok(arr) = resolved.as_array() else { continue };
       if arr.first().and_then(|o| o.as_name().ok()) != Some(b"Pattern".as_slice()) {
         continue;
       }
       let Some(under) = arr.get(1).and_then(|o| o.as_name().ok()) else {
         continue;
       };
-      let Some((comps, kind)) = classify(doc, None, under) else {
+      let Some((comps, kind)) = classify(doc, Some(&dict), under) else {
         continue;
       };
       if convert_values(&vec![0.5; comps], kind, target, mono_threshold).is_none() {

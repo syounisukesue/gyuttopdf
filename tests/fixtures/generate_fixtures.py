@@ -94,8 +94,14 @@ LOREM = [
 ]
 
 
-def simple_document(title, pages_content, extra_resources="", catalog_extra="",
-                    page_extra="", pages_extra=""):
+def simple_document(
+    title,
+    pages_content,
+    extra_resources="",
+    catalog_extra="",
+    page_extra="",
+    pages_extra="",
+):
     """pages_content: list of content-stream strings (uncompressed)."""
     pdf = Pdf()
     f1 = font(pdf)
@@ -142,8 +148,11 @@ def business_document():
     for row in range(8):
         y = 420 - row * 22
         table.append(f"0.5 w 56 {y} m 539 {y} l S")
-        table.append(text_lines([f"Item {row + 1}", f"{(row + 1) * 1234} units"],
-                                x=64, y=y + 6, size=10))
+        table.append(
+            text_lines(
+                [f"Item {row + 1}", f"{(row + 1) * 1234} units"], x=64, y=y + 6, size=10
+            )
+        )
     content = text_lines(lines) + "\n" + "\n".join(table)
     return simple_document("Synthetic business document", [content])
 
@@ -151,15 +160,23 @@ def business_document():
 def lecture_slides():
     pdf = Pdf()
     f1 = font(pdf)
-    image = rgb_image(pdf, 240, 135,
-                      lambda x, y: (x * 255 // 240, y * 255 // 135, 160))
+    image = rgb_image(pdf, 240, 135, lambda x, y: (x * 255 // 240, y * 255 // 135, 160))
     content = (
         "0.12 0.2 0.45 rg 0 0 960 540 re f\n"
         "1 1 1 rg\n"
-        + text_lines(["Lecture slide (synthetic)", "- First point",
-                      "- Second point", "- Third point"],
-                     x=60, y=470, size=28, leading=42)
-        + f"\nq 420 0 0 236 480 60 cm /Im1 Do Q\n"
+        + text_lines(
+            [
+                "Lecture slide (synthetic)",
+                "- First point",
+                "- Second point",
+                "- Third point",
+            ],
+            x=60,
+            y=470,
+            size=28,
+            leading=42,
+        )
+        + "\nq 420 0 0 236 480 60 cm /Im1 Do Q\n"
     )
     stream = pdf.stream("", content)
     page = pdf.add(
@@ -169,7 +186,8 @@ def lecture_slides():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic lecture slides"))
 
@@ -177,16 +195,18 @@ def lecture_slides():
 def manual():
     pages = []
     for chapter in range(1, 5):
-        pages.append(text_lines(
-            [f"Chapter {chapter}: operation (synthetic)"] + LOREM * 6))
+        pages.append(
+            text_lines([f"Chapter {chapter}: operation (synthetic)"] + LOREM * 6)
+        )
     return simple_document("Synthetic manual", pages)
 
 
 def specification():
     pages = []
     for section in range(1, 13):
-        pages.append(text_lines(
-            [f"{section}. Requirements (synthetic)"] + LOREM * 8, size=10))
+        pages.append(
+            text_lines([f"{section}. Requirements (synthetic)"] + LOREM * 8, size=10)
+        )
     return simple_document("Synthetic specification", pages)
 
 
@@ -195,8 +215,9 @@ def latex_paper():
     # imitating the shape of a LaTeX-produced paper.
     left = text_lines(["Abstract (synthetic)"] + LOREM * 3, x=56, y=740, size=9)
     right = text_lines(["1 Introduction"] + LOREM * 3, x=320, y=740, size=9)
-    rules = "\n".join(f"0.4 w 56 {700 - i * 18} m 280 {700 - i * 18} l S"
-                      for i in range(20))
+    rules = "\n".join(
+        f"0.4 w 56 {700 - i * 18} m 280 {700 - i * 18} l S" for i in range(20)
+    )
     return simple_document("Synthetic paper", [left + "\n" + right + "\n" + rules])
 
 
@@ -217,7 +238,8 @@ def print_to_pdf():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic print-to-PDF output"))
 
@@ -247,7 +269,8 @@ def scanned_document():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic scanned document"))
 
@@ -255,7 +278,9 @@ def scanned_document():
 def photo_image():
     pdf = Pdf()
     image = rgb_image(
-        pdf, 480, 300,
+        pdf,
+        480,
+        300,
         lambda x, y: (
             int(127 + 120 * math.sin(x / 37.0) * math.cos(y / 53.0)),
             int(127 + 120 * math.sin((x + y) / 71.0)),
@@ -270,7 +295,8 @@ def photo_image():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic photo page"))
 
@@ -303,7 +329,8 @@ def form_fields():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(
         f"<< /Type /Catalog /Pages {pages} 0 R /AcroForm << "
         f"/Fields [{widget1} 0 R {widget2} 0 R] "
@@ -335,7 +362,8 @@ def annotations():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic annotated page"))
 
@@ -363,10 +391,10 @@ def structured():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     elem = pdf.add(
-        "<< /Type /StructElem /S /P /Pg {page} 0 R /K 0 >>".replace(
-            "{page}", str(page))
+        "<< /Type /StructElem /S /P /Pg {page} 0 R /K 0 >>".replace("{page}", str(page))
     )
     root = pdf.add(
         f"<< /Type /StructTreeRoot /K [{elem} 0 R] "
@@ -398,7 +426,8 @@ def signed():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(
         f"<< /Type /Catalog /Pages {pages} 0 R /AcroForm << "
         f"/Fields [{widget} 0 R] /SigFlags 3 >> >>"
@@ -417,8 +446,10 @@ def regression_small_cm():
 def regression_rotate_zero():
     content = text_lines(["Upright page (synthetic)"] + LOREM)
     return simple_document(
-        "Synthetic rotate zero", [content],
-        page_extra="/Rotate 0", pages_extra="/Rotate 90",
+        "Synthetic rotate zero",
+        [content],
+        page_extra="/Rotate 0",
+        pages_extra="/Rotate 90",
     )
 
 
@@ -444,7 +475,8 @@ def regression_named_colorspace_image():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic named color space image"))
 
@@ -459,9 +491,8 @@ def regression_pattern_content():
         "/BBox [0 0 120 24] /XStep 120 /YStep 24",
         "0.8 0.2 0.2 rg 0 0 120 24 re f BT /F2 10 Tf 4 8 Td (pattern) Tj ET",
     )
-    content = (
-        "/Pattern cs /P1 scn 56 560 400 160 re f\n"
-        + text_lines(["Pattern page (synthetic)"])
+    content = "/Pattern cs /P1 scn 56 560 400 160 re f\n" + text_lines(
+        ["Pattern page (synthetic)"]
     )
     stream = pdf.stream("", content)
     page = pdf.add(
@@ -472,7 +503,8 @@ def regression_pattern_content():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic pattern page"))
 
@@ -493,7 +525,8 @@ def regression_inline_javascript_next():
     )
     pages = pdf.add(f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     pdf.objects[page - 1] = pdf.objects[page - 1].replace(
-        b"{pages}", str(pages).encode())
+        b"{pages}", str(pages).encode()
+    )
     catalog = pdf.add(f"<< /Type /Catalog /Pages {pages} 0 R >>")
     return pdf.build(catalog, info(pdf, "Synthetic inline action page"))
 
@@ -533,14 +566,14 @@ def main():
     encrypted = out_dir / "encrypted-empty-user-password.pdf"
     if qpdf:
         subprocess.run(
-            [qpdf, "--encrypt", "", "owner", "256", "--", str(plain),
-             str(encrypted)],
+            [qpdf, "--encrypt", "", "owner", "256", "--", str(plain), str(encrypted)],
             check=True,
         )
         print("wrote encrypted-empty-user-password.pdf")
     else:
-        print("qpdf not found; skipped encrypted-empty-user-password.pdf",
-              file=sys.stderr)
+        print(
+            "qpdf not found; skipped encrypted-empty-user-password.pdf", file=sys.stderr
+        )
 
 
 if __name__ == "__main__":

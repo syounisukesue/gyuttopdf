@@ -36,6 +36,20 @@ from whitespace. Record the sizes before and after.
 Do not add real documents as fixtures. Add a synthetic one instead, and
 extend `tests/fixtures/generate_fixtures.py` so it can be rebuilt.
 
+Python scripts are checked with Ruff and Ty. Before submitting a change to
+one, run:
+
+```
+ruff check tests/fixtures/generate_fixtures.py
+ruff format --check tests/fixtures/generate_fixtures.py
+ty check tests/fixtures/generate_fixtures.py
+```
+
+All three must pass without findings. Regenerate the fixtures afterwards
+and confirm that the PDFs are unchanged, apart from
+`encrypted-empty-user-password.pdf`, whose encryption data differs on each
+run.
+
 ## Requirements
 
 A conversion that cannot be done equivalently is skipped and reported. It is

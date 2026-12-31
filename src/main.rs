@@ -273,9 +273,15 @@ pub(crate) fn run() -> Result<(), String> {
       after,
       (1.0 - after as f64 / before) * 100.0
     );
-    println!("  警告: gs の再蒸留のため構造ツリー・レイヤー・注釈の一部は失われる");
+    if !kept_input {
+      println!("  警告: gs の再蒸留のため構造ツリー・レイヤー・注釈の一部は失われる");
+    }
     if let Some(w) = enc_warn {
-      println!("  警告: {w}");
+      if kept_input {
+        println!("  注記: 入力をそのまま書いたため暗号化と権限制限は残る");
+      } else {
+        println!("  警告: {w}");
+      }
     }
     if let Some(reason) = gs_verify_err {
       println!("  警告: 出力の自己検証に失敗したため入力をそのまま書いた: {reason}");
@@ -498,6 +504,18 @@ pub(crate) fn run() -> Result<(), String> {
   } else {
     (out_bytes, None)
   };
+  if verify_failed || keep_input_for_size {
+    // 入力をそのまま書く場合、暗号化は外れていない。復号の警告は実態と合わない。
+    let before = stats.warnings.len();
+    stats
+      .warnings
+      .retain(|w| !w.contains("暗号化と権限制限が外れる"));
+    if stats.warnings.len() != before {
+      stats
+        .notes
+        .push("入力をそのまま書いたため暗号化と権限制限は残る".into());
+    }
+  }
   write_atomic(&output, &final_bytes)?;
 
   let before = (input_bytes.len() as f64).max(1.0);

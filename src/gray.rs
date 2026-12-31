@@ -175,7 +175,7 @@ fn classify(
         };
       }
       if let Ok(n) = resolved.as_name() {
-        return classify(doc, None, n);
+        return classify(doc, resources, n);
       }
       None
     }
@@ -213,7 +213,9 @@ fn classify_pattern(
   match arr.get(1) {
     None => Some((0, SrcKind::Keep)),
     Some(under) => {
-      let uname = under.as_name().ok()?;
+      // 下地色空間が間接参照でも名前として解決する
+      let (_, resolved) = deref(doc, under)?;
+      let uname = resolved.as_name().ok()?;
       classify(doc, resources, uname)
     }
   }
@@ -238,9 +240,9 @@ fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_thr
       if arr.first().and_then(|o| o.as_name().ok()) != Some(b"Pattern".as_slice()) {
         continue;
       }
-      let Some(under) = arr.get(1).and_then(|o| o.as_name().ok()) else {
-        continue;
-      };
+      let Some(under_obj) = arr.get(1) else { continue };
+      let Some((_, under_resolved)) = deref(doc, under_obj) else { continue };
+      let Some(under) = under_resolved.as_name().ok() else { continue };
       let Some((comps, kind)) = classify(doc, Some(&dict), under) else {
         continue;
       };

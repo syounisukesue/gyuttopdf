@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a wrong result, an error, or a file that does not shrink.
+title: ""
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach a real document. Attach the smallest synthetic PDF
+        file that reproduces the problem, or describe the application that
+        produced the file and the export settings you used.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: State what happens. Include the exact warning or error text.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: Give the full command line, without file names that identify you.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input PDF
+      description: >-
+        State the kind of file, the application that produced it, the page
+        count, and the file size. Paste the output of
+        `gyuttopdf --analyze` when you can.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: State what should happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Give the output of `gyuttopdf --version`, or the commit.
+      placeholder: 0.6.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Windows 11, macOS 15, Ubuntu 24.04
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: The attached file, if any, contains no private information.
+          required: true

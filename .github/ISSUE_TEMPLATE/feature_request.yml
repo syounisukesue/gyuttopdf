@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a change or a new option.
+title: ""
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach a real document. Describe the kind of file instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: >-
+        State the problem first. Give a measured size or a concrete file
+        shape when the request is about compression.
+    validations:
+      required: true
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: State who needs this, and for what kind of PDF file.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: State the change you propose, and the scope it should cover.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround
+      description: State what you do today, or write None.
+    validations:
+      required: true

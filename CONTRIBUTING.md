@@ -24,6 +24,18 @@ Source files must remain within 550 lines after `cargo fmt` is applied.
 If a change exceeds this limit, split the file along the existing
 module boundaries.
 
+## Testing
+
+Synthetic test PDFs live in `tests/fixtures/`. They imitate the shapes of
+real documents without containing any, so they can be shared freely.
+`tests/fixtures/README.md` lists what each file checks and how to verify a
+change against them: compress each fixture, confirm that the output passes
+`qpdf --check`, and confirm that the extracted text matches the input apart
+from whitespace. Record the sizes before and after.
+
+Do not add real documents as fixtures. Add a synthetic one instead, and
+extend `tests/fixtures/generate_fixtures.py` so it can be rebuilt.
+
 ## Requirements
 
 A conversion that cannot be done equivalently is skipped and reported. It is

@@ -74,6 +74,9 @@ fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
       args.push("--mono-dither".into());
     }
   }
+  if opts.zopfli {
+    args.push("--zopfli".into());
+  }
   if opts.subset_form_fonts {
     args.push("--subset-form-fonts".into());
   }

@@ -81,6 +81,7 @@ pub(super) const ENTRIES: &[(&str, &str, &str)] = &[
       --subset S      サブセット指定 pdfa-2b|pdfx-4|pdfua-1 (適合の保証はない)
       --target T      対象ビューアー any|acrobat|sumatra|pdfjs|pdfium
       --brotli        BrotliDecodeで圧縮する (PDF 2.0拡張。読めるビューアーが限られる)
+      --zopfli        Flateストリームをzopfliで圧縮する (大幅に遅いが少し小さくなる)
       --inline-forms / --no-inline-forms
                       1回だけ使われるForm XObjectを展開する / しない
       --aggressive    透明度グループも畳む (半透明の重なり合成が変わる場合がある)
@@ -139,6 +140,7 @@ Options:
       --subset S      Subset specification pdfa-2b|pdfx-4|pdfua-1 (conformance is not guaranteed)
       --target T      Target viewer any|acrobat|sumatra|pdfjs|pdfium
       --brotli        Compress with BrotliDecode (PDF 2.0 extension; few viewers can read it)
+      --zopfli        Compress Flate streams with zopfli (much slower, slightly smaller)
       --inline-forms / --no-inline-forms
                       Expand / do not expand Form XObjects used only once
       --aggressive    Also flatten transparency groups (translucent overlap compositing may change)

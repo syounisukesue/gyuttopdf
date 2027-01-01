@@ -134,6 +134,7 @@ pub(crate) struct Opts {
   pub(crate) compat: Option<String>,
   pub(crate) sampling: Sampling,
   pub(crate) brotli: bool,
+  pub(crate) zopfli: bool,
   pub(crate) inline_forms: bool,
   pub(crate) aggressive: bool,
   pub(crate) via_gs: bool,
@@ -442,7 +443,7 @@ pub(crate) fn run() -> Result<(), String> {
   if let Some(v) = &opts.compat {
     stats.warnings.extend(audit_version(&doc, v));
   }
-  recompress_streams(&mut doc, &mut stats, opts.brotli, opts.pdfa);
+  recompress_streams(&mut doc, &mut stats, opts.brotli, opts.zopfli, opts.pdfa);
   if opts.brotli {
     add_brotli_extension(&mut doc);
     stats

@@ -5,6 +5,11 @@ pub(super) const ENTRIES: &[(&str, &str, &str)] = &[
     "skipped recompressing {0} stream(s) that exceed the decompressed size limit",
   ),
   (
+    "streams.zopfli_budget",
+    "zopfli の時間上限に達したため{0}件のストリームは通常の Flate で圧縮した",
+    "compressed {0} stream(s) with ordinary Flate after reaching the zopfli time budget",
+  ),
+  (
     "pdfa.actions_removed",
     "PDF/A化のためJavaScript/アクションを{0}件除去した",
     "removed {0} JavaScript/action entries for PDF/A conversion",

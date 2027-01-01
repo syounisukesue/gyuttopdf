@@ -81,11 +81,21 @@ decision pending.
 These items are not decided against. Each needs a measurement or a review
 before it can move to Planned or Decided against.
 
-- zopfli, by default or behind a slow option. Revisit when stream
-  recompression dominates the remaining size in `--analyze` output.
-- Replacing the DEFLATE implementation with libdeflate. PNG predictor
-  selection is implemented. A new dependency still needs license and
-  maintenance review.
-- Cropping images to their visible region. Revisit when `--analyze`
-  shows a low visible ratio on real files. Shared images need union or
-  duplication handling.
+- Replacing the DEFLATE implementation with libdeflate. Reviewed in
+  January 2027: libdeflate itself is MIT and actively released (1.27 in
+  December 2026), and the Rust binding `libdeflater` is Apache-2.0 and
+  maintained, but it is not a `flate2` backend, so adopting it means a
+  second compression path plus a C build. The `flate2` backends
+  `zlib-rs` and `zlib-ng` cover the speed side without that cost. The
+  remaining question is measurement: whether stream recompression time
+  or size improves enough on real files to justify either change.
+- Cropping images to their visible region. Limiting this to images
+  drawn exactly once removes the shared-image problem, but the safe
+  subset is still narrow: axis-aligned placement without rotation or
+  skew, no clip path other than the page box, no soft mask (or a soft
+  mask cropped identically), and a content-stream rewrite of the
+  placement matrix that matches the cropped pixels. `--analyze` reports
+  the visible ratio against the page box only, not against clip paths,
+  so the gain cannot be estimated from current output. Revisit when
+  real files show a low visible ratio and the placement tracking can be
+  shared with the existing image sizing code.

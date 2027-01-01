@@ -73,6 +73,7 @@ pub(crate) fn default_opts() -> Opts {
     compat: None,
     sampling: Sampling::S420,
     brotli: false,
+    zopfli: false,
     inline_forms: true,
     aggressive: false,
     via_gs: false,
@@ -293,6 +294,14 @@ fn parse_from_with_env(argv: Vec<String>, env_lang: Option<&str>) -> Result<Opts
       "--no-brotli" => {
         seen.push("no-brotli");
         o.brotli = false;
+      }
+      "--zopfli" => {
+        seen.push("zopfli");
+        o.zopfli = true;
+      }
+      "--no-zopfli" => {
+        seen.push("no-zopfli");
+        o.zopfli = false;
       }
       "--inline-forms" => {
         seen.push("inline-forms");

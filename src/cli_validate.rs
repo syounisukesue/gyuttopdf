@@ -28,6 +28,7 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
     ("strip-hinting", "keep-hinting"),
     ("linearize", "no-linearize"),
     ("brotli", "no-brotli"),
+    ("zopfli", "no-zopfli"),
     ("inline-forms", "no-inline-forms"),
   ] {
     if has(a) && has(b) {

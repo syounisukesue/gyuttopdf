@@ -12,12 +12,28 @@ pub(crate) fn brotli_compress(plain: &[u8]) -> Vec<u8> {
   out
 }
 
+/// Total time budget for zopfli across one document. Past this, remaining
+/// streams fall back to ordinary Flate so a large file cannot run unbounded.
+const ZOPFLI_BUDGET_SECS: u64 = 120;
+
+pub(crate) fn zopfli_compress(plain: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  let options = zopfli::Options::default();
+  if zopfli::compress(options, zopfli::Format::Zlib, plain, &mut out).is_err() {
+    return flate(plain);
+  }
+  out
+}
+
 pub(crate) fn recompress_streams(
   doc: &mut Document,
   stats: &mut Stats,
   use_brotli: bool,
+  use_zopfli: bool,
   keep_metadata_plain: bool,
 ) {
+  let zopfli_start = std::time::Instant::now();
+  let mut zopfli_skipped = 0usize;
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
   let mut skipped_large = 0usize;
   for id in ids {
@@ -55,7 +71,14 @@ pub(crate) fn recompress_streams(
     }
     let (compressed, filter): (Vec<u8>, &[u8]) = if use_brotli {
       (brotli_compress(&plain), b"BrotliDecode")
+    } else if use_zopfli && zopfli_start.elapsed().as_secs() < ZOPFLI_BUDGET_SECS {
+      let z = zopfli_compress(&plain);
+      let f = flate(&plain);
+      (if z.len() < f.len() { z } else { f }, b"FlateDecode")
     } else {
+      if use_zopfli {
+        zopfli_skipped += 1;
+      }
       (flate(&plain), b"FlateDecode")
     };
     if compressed.len() + 19 < stream.content.len() {
@@ -79,6 +102,11 @@ pub(crate) fn recompress_streams(
       s.set_plain_content(plain);
       stats.streams_recompressed += 1;
     }
+  }
+  if zopfli_skipped > 0 {
+    stats
+      .notes
+      .push(crate::msg!("streams.zopfli_budget", zopfli_skipped));
   }
   if skipped_large > 0 {
     stats
@@ -427,4 +455,21 @@ pub(crate) fn resource_map<'a>(
     }
   }
   map
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::io::Read as _;
+
+  #[test]
+  fn zopfli_output_is_valid_zlib_and_not_larger_than_flate() {
+    let plain = b"hello hello hello hello hello hello hello hello".repeat(20);
+    let z = zopfli_compress(&plain);
+    assert!(z.len() <= flate(&plain).len());
+    let mut dec = flate2::read::ZlibDecoder::new(&z[..]);
+    let mut back = Vec::new();
+    dec.read_to_end(&mut back).unwrap();
+    assert_eq!(back, plain);
+  }
 }

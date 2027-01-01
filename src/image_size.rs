@@ -1,11 +1,11 @@
 use crate::*;
 
-// ---------- 画像の表示サイズ ----------
+// ---------- Image display sizes ----------
 
 pub(crate) type Matrix = [f64; 6];
 
 pub(crate) fn mat_mul(m: Matrix, n: Matrix) -> Matrix {
-  // m の後に n を適用する合成 (PDFの行ベクトル規約)
+  // Composition applying n after m (PDF row-vector convention)
   [
     m[0] * n[0] + m[1] * n[2],
     m[0] * n[1] + m[1] * n[3],
@@ -39,8 +39,8 @@ pub(crate) fn array_matrix(doc: &Document, dict: &Dictionary, key: &[u8]) -> Opt
   Some(m)
 }
 
-/// 画像オブジェクトID → 表示サイズ(pt)の最大値。
-/// ページから辿れない画像は入らない (=縮小しない)。
+/// Image object ID to maximum display size (pt).
+/// Images unreachable from pages are absent (= not downscaled).
 pub(crate) fn image_display_sizes(doc: &Document) -> HashMap<ObjectId, (f64, f64)> {
   let mut sizes: HashMap<ObjectId, (f64, f64)> = HashMap::new();
   for (_, page_id) in doc.get_pages() {
@@ -56,7 +56,7 @@ pub(crate) fn image_display_sizes(doc: &Document) -> HashMap<ObjectId, (f64, f64
         &mut sizes,
       );
     }
-    // 注釈の外観ストリームは Rect の大きさで表示される
+    // Annotation appearance streams are displayed at the Rect size
     let Some(page) = doc.objects.get(&page_id).and_then(dict_of) else {
       continue;
     };
@@ -195,8 +195,9 @@ pub(crate) fn walk_content(
   stack.pop();
 }
 
-/// 単位正方形の画像が CTM で写る先の表示サイズ(pt)。
-/// 直交時は各辺の長さをそのまま保ち、スキューがある場合のみ非直交角に応じた最大伸長係数を掛ける。
+/// Display size (pt) where a unit-square image lands under the CTM.
+/// When orthogonal, keep each side length as-is; only with skew, multiply by the
+/// maximum stretch factor for the non-orthogonal angle.
 pub(crate) fn ctm_image_span(ctm: Matrix) -> (f64, f64) {
   let (a, b, c, d) = (ctm[0], ctm[1], ctm[2], ctm[3]);
   let lx = (a * a + b * b).sqrt();

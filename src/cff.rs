@@ -1,10 +1,10 @@
-// CFF (Type1C) の構築と Type2 CharString への変換。
-// CFF仕様 (Adobe Technical Note #5176 / #5177) から自前で書いた。
-// サブルーチンはインライン化済みのため Local Subrs は持たない。
+// CFF (Type1C) construction and conversion to Type2 CharStrings.
+// Written from scratch from the CFF specification (Adobe Technical Note #5176 / #5177).
+// Subroutines are inlined, so there are no Local Subrs.
 use crate::cffread::encode_index;
 use crate::type1::*;
-/// Private DICT のエントリ列 (演算子, オペランド)。
-/// 配列値は差分符号化済みで入れる。
+/// Private DICT entries (operator, operands).
+/// Array values are stored delta-encoded.
 #[derive(Default, Clone)]
 pub(crate) struct PrivateDict(pub(crate) Vec<(Vec<u8>, Vec<f64>)>);
 pub(crate) fn private_op(name: &str) -> Option<(&'static [u8], bool)> {
@@ -25,10 +25,10 @@ pub(crate) fn private_op(name: &str) -> Option<(&'static [u8], bool)> {
     _ => return None,
   })
 }
-/// CFF に入れる1グリフ (名前, コード, 幅, 幅を除いた CharString)。
-/// glyphs[0] は .notdef でコードなし。
+/// One glyph to put in the CFF (name, code, width, CharString without the width).
+/// glyphs[0] is .notdef and has no code.
 pub(crate) type CffGlyph = (String, Option<u8>, f64, Vec<u8>);
-/// (名前, FontBBox, FontMatrix, Private, グリフ列)
+/// (name, FontBBox, FontMatrix, Private, glyphs)
 pub(crate) type CffFont = (String, [f64; 4], [f64; 6], PrivateDict, Vec<CffGlyph>);
 pub(crate) fn encode_t2_number(out: &mut Vec<u8>, v: f64) {
   if v == v.trunc() && v.abs() < 32768.0 {
@@ -40,7 +40,7 @@ pub(crate) fn encode_t2_number(out: &mut Vec<u8>, v: f64) {
       _ => out.extend([28].into_iter().chain((n as i16).to_be_bytes())),
     }
   } else {
-    // 16.16 固定小数点
+    // 16.16 fixed point
     out.extend(
       [255]
         .into_iter()
@@ -53,7 +53,7 @@ fn encode_dict_number(out: &mut Vec<u8>, v: f64) {
     encode_t2_number(out, v);
     return;
   }
-  // 実数 (30 + ニブル列)
+  // Real number (30 + nibble sequence)
   out.push(30);
   let nibbles: Vec<u8> = format!("{v}")
     .bytes()
@@ -69,8 +69,8 @@ fn encode_dict_number(out: &mut Vec<u8>, v: f64) {
   }
 }
 pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
-  // 幅: 最頻値を defaultWidthX = nominalWidthX にし、違うグリフだけ
-  // 差分を CharString 先頭に置く。
+  // Widths: make the most frequent value defaultWidthX = nominalWidthX,
+  // and put the difference at the head of the CharString only for glyphs that differ.
   let nominal = font
     .4
     .iter()
@@ -88,10 +88,10 @@ pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
       cs
     })
     .collect();
-  // グリフ名は標準文字列かどうかによらず String INDEX へ入れる。
-  // charset の SID が指す文字列が同じなら名前解決は変わらない。
+  // Glyph names go into the String INDEX whether or not they are standard strings.
+  // Name resolution is unchanged as long as the string the charset SID points to is the same.
   let mut strings: Vec<&[u8]> = Vec::new();
-  let mut charset = vec![0u8]; // 形式0
+  let mut charset = vec![0u8]; // format 0
   for g in &font.4[1..] {
     let idx = strings
       .iter()
@@ -102,7 +102,7 @@ pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
       });
     charset.extend_from_slice(&(391 + idx as u16).to_be_bytes());
   }
-  // Encoding 形式0: GID 1.. の順にコード列
+  // Encoding format 0: codes in GID 1.. order
   let mut encoding = vec![0u8, (font.4.len() - 1) as u8];
   encoding.extend(font.4[1..].iter().map(|g| g.1.unwrap_or(0)));
   let name_index = encode_index(&[font.0.as_bytes()]);
@@ -118,13 +118,13 @@ pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
     private.extend_from_slice(op);
   }
   if nominal != 0.0 {
-    // defaultWidthX と nominalWidthX は同じ値にする
+    // Give defaultWidthX and nominalWidthX the same value
     for op in [20u8, 21] {
       encode_dict_number(&mut private, nominal);
       private.push(op);
     }
   }
-  // Top DICT はオフセットを固定長で書くので、長さは値によらない。
+  // Top DICT offsets are written in fixed length, so its length does not depend on the values.
   let top_dict = |charset_off: i32, encoding_off: i32, cs_off: i32, private_off: i32| {
     let mut d = Vec::new();
     for v in font.1 {
@@ -163,7 +163,7 @@ pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
     cs_off as i32,
     private_off as i32,
   );
-  // Header (major, minor, hdrSize, offSize) から Private DICT まで連結する
+  // Concatenate from the Header (major, minor, hdrSize, offSize) through the Private DICT
   let parts: [&[u8]; 9] = [
     &[1, 0, 4, 1],
     &name_index,
@@ -177,7 +177,7 @@ pub(crate) fn build_cff(font: &CffFont) -> Vec<u8> {
   ];
   parts.concat()
 }
-/// 変換済みグリフ (幅, sbx, CharString, seac の部品名)。
+/// Converted glyph (width, sbx, CharString, seac component names).
 pub(crate) type InterpretedGlyph = (f64, f64, Vec<u8>, Vec<String>);
 type FlexState = ((f64, f64), Vec<(f64, f64)>);
 #[derive(Default)]
@@ -202,12 +202,12 @@ pub(crate) fn interpret_glyph(font: &Type1Font, name: &str) -> Res<InterpretedGl
 }
 fn interpret_depth(font: &Type1Font, name: &str, depth: usize) -> Res<InterpretedGlyph> {
   if depth > 2 {
-    return Err("seac の入れ子が深すぎる".into());
+    return Err(crate::msg!("cff.seac_too_deep"));
   }
   let cs = font
     .charstrings
     .get(name)
-    .ok_or_else(|| format!("グリフ {name} がない"))?;
+    .ok_or_else(|| crate::msg!("cff.glyph_missing", name))?;
   let mut it = Interp {
     font: Some(font),
     depth,
@@ -223,11 +223,14 @@ fn interpret_depth(font: &Type1Font, name: &str, depth: usize) -> Res<Interprete
 }
 impl Interp<'_> {
   fn pop(&mut self) -> Res<f64> {
-    self.stack.pop().ok_or_else(|| "スタック不足".into())
+    self
+      .stack
+      .pop()
+      .ok_or_else(|| crate::msg!("cff.stack_underflow"))
   }
   fn pop_n<const N: usize>(&mut self) -> Res<[f64; N]> {
     if self.stack.len() < N {
-      return Err("スタック不足".into());
+      return Err(crate::msg!("cff.stack_underflow"));
     }
     Ok(
       self
@@ -252,7 +255,7 @@ impl Interp<'_> {
   }
   fn run(&mut self, cs: &[u8], depth: usize) -> Res<()> {
     if depth > 16 {
-      return Err("callsubr の入れ子が深すぎる".into());
+      return Err(crate::msg!("cff.callsubr_too_deep"));
     }
     let mut i = 0;
     while i < cs.len() && !self.ended {
@@ -261,7 +264,7 @@ impl Interp<'_> {
       match b {
         32..=246 => self.stack.push(b as f64 - 139.0),
         247..=254 => {
-          let n = *cs.get(i).ok_or("CharStringが切れている")? as f64;
+          let n = *cs.get(i).ok_or(crate::msg!("cff.charstring_truncated"))? as f64;
           i += 1;
           let (m, sign) = if b <= 250 {
             (b as f64 - 247.0, 1.0)
@@ -271,14 +274,16 @@ impl Interp<'_> {
           self.stack.push(m * 256.0 + sign * (n + 108.0));
         }
         255 => {
-          let bytes = cs.get(i..i + 4).ok_or("CharStringが切れている")?;
+          let bytes = cs
+            .get(i..i + 4)
+            .ok_or(crate::msg!("cff.charstring_truncated"))?;
           self
             .stack
             .push(i32::from_be_bytes(bytes.try_into().unwrap()) as f64);
           i += 4;
         }
         12 => {
-          let esc = *cs.get(i).ok_or("CharStringが切れている")?;
+          let esc = *cs.get(i).ok_or(crate::msg!("cff.charstring_truncated"))?;
           i += 1;
           if self.escape_op(esc)? {
             return Ok(());
@@ -313,7 +318,7 @@ impl Interp<'_> {
           22 => (self.pop()?, 0.0),
           _ => (0.0, self.pop()?),
         };
-        // flex 中の moveto は点の記録用で、出力しない
+        // A moveto during flex only records a point; it is not output
         if self.flex.is_none() {
           if !self.path_started {
             self.path_started = true;
@@ -330,14 +335,14 @@ impl Interp<'_> {
         self.cur.1 += dy;
       }
       5..=8 | 30 | 31 => self.path_op(op)?,
-      9 => {} // closepath は暗黙に閉じる
+      9 => {} // closepath closes implicitly
       10 => {
         let idx = self.pop()? as usize;
         let font = self.font.unwrap();
         let subr = font
           .subrs
           .get(idx)
-          .ok_or_else(|| format!("Subrs {idx} がない"))?
+          .ok_or_else(|| crate::msg!("cff.subrs_missing", idx))?
           .clone();
         self.run(&subr, depth + 1)?;
       }
@@ -353,13 +358,13 @@ impl Interp<'_> {
         self.ended = true;
         return Ok(true);
       }
-      _ => return Err(format!("未対応の CharString 演算子 {op}")),
+      _ => return Err(crate::msg!("cff.unsupported_operator", op)),
     }
     Ok(false)
   }
   fn escape_op(&mut self, esc: u8) -> Res<bool> {
     match esc {
-      0 => {} // dotsection は落とす
+      0 => {} // dotsection is dropped
       1 | 2 => {
         let a: [f64; 6] = self.pop_n()?;
         for pair in a.chunks(2) {
@@ -368,7 +373,7 @@ impl Interp<'_> {
         }
       }
       6 => {
-        // seac → Type2 の endchar 4引数形式
+        // seac -> Type2 endchar with 4 operands
         let [_asb, adx, ady, bchar, achar] = self.pop_n()?;
         let (bchar, achar) = (bchar as u8, achar as u8);
         let base = crate::glyph_names::standard_name(bchar).to_string();
@@ -384,7 +389,7 @@ impl Interp<'_> {
       7 => {
         let [sbx, sby, width, wy] = self.pop_n()?;
         if sby != 0.0 || wy != 0.0 {
-          return Err("縦書き sbw は未対応".into());
+          return Err(crate::msg!("cff.vertical_sbw_unsupported"));
         }
         (self.sbx, self.width, self.cur) = (sbx, width, (sbx, 0.0));
       }
@@ -392,13 +397,16 @@ impl Interp<'_> {
         let b = self.pop()?;
         let a = self.pop()?;
         if b == 0.0 {
-          return Err("div by zero".into());
+          return Err(crate::msg!("cff.div_by_zero"));
         }
         self.stack.push(a / b);
       }
       16 => self.call_other_subr()?,
       17 => {
-        let v = self.results.pop().ok_or("pop する値がない")?;
+        let v = self
+          .results
+          .pop()
+          .ok_or(crate::msg!("cff.nothing_to_pop"))?;
         self.stack.push(v);
       }
       33 => {
@@ -409,13 +417,13 @@ impl Interp<'_> {
           self.cur = (x, y);
         }
       }
-      _ => return Err(format!("未対応の CharString 拡張演算子 12 {esc}")),
+      _ => return Err(crate::msg!("cff.unsupported_escape_operator", esc)),
     }
     Ok(false)
   }
   fn path_op(&mut self, op: u8) -> Res<()> {
-    // Type1 では通常ちょうど必要な数だけ積まれているため、
-    // スタック全体をこの演算子のオペランドとして取る。
+    // In Type1 exactly the needed number is normally pushed, so take
+    // the whole stack as this operator's operands.
     let unit = match op {
       5 => 2,
       6 | 7 => 1,
@@ -423,11 +431,11 @@ impl Interp<'_> {
       _ => 4, // 30, 31
     };
     if self.stack.is_empty() || !self.stack.len().is_multiple_of(unit) {
-      return Err("オペランド数が合わない".into());
+      return Err(crate::msg!("cff.operand_count_mismatch"));
     }
     let a = std::mem::take(&mut self.stack);
     self.ensure_moveto();
-    // 現在点の更新。31 (hvcurveto) 以外は偶数番目と奇数番目の和で決まる。
+    // Update the current point. Except for 31 (hvcurveto), it is the sum of the even- and odd-indexed operands.
     let even: f64 = a.iter().step_by(2).sum();
     let odd: f64 = a.iter().skip(1).step_by(2).sum();
     let (dx, dy) = match op {
@@ -447,19 +455,22 @@ impl Interp<'_> {
     let which = self.pop()? as i64;
     let n = self.pop()? as usize;
     if self.stack.len() < n {
-      return Err("スタック不足".into());
+      return Err(crate::msg!("cff.stack_underflow"));
     }
     let args = self.stack.split_off(self.stack.len() - n);
     match which {
       0 => {
-        // flex 終了: args = [fd, endx, endy]。記録した7点の
-        // 先頭は参照点で、残り6点が2本の曲線を表す。
+        // End of flex: args = [fd, endx, endy]. Of the 7 recorded points,
+        // the first is the reference point and the remaining 6 form two curves.
         if args.len() != 3 {
-          return Err("flex の引数が合わない".into());
+          return Err(crate::msg!("cff.flex_operand_mismatch"));
         }
-        let (start, points) = self.flex.take().ok_or("flex の開始がない")?;
+        let (start, points) = self
+          .flex
+          .take()
+          .ok_or(crate::msg!("cff.flex_not_started"))?;
         if points.len() != 7 {
-          return Err(format!("flex の点が {} 個", points.len()));
+          return Err(crate::msg!("cff.flex_point_count", points.len()));
         }
         self.ensure_moveto();
         let mut operands = Vec::new();
@@ -471,28 +482,31 @@ impl Interp<'_> {
         operands.push(args[0]);
         self.push_op(&operands, &[12, 35]);
         self.cur = (args[1], args[2]);
-        // pop pop setcurrentpoint 用に endx, endy を返す
+        // Return endx, endy for pop pop setcurrentpoint
         self.results.extend([args[2], args[1]]);
       }
       1 => {
         if self.flex.is_some() {
-          return Err("flex が入れ子になっている".into());
+          return Err(crate::msg!("cff.flex_nested"));
         }
         self.flex = Some((self.cur, Vec::new()));
       }
       2 => {
-        let (_, points) = self.flex.as_mut().ok_or("flex の開始がない")?;
+        let (_, points) = self
+          .flex
+          .as_mut()
+          .ok_or(crate::msg!("cff.flex_not_started"))?;
         points.push(self.cur);
       }
       3 => {
-        // ヒント置換: Subrs 番号を pop で返し、続く callsubr が
-        // 新しいステムを宣言する (ステム自体は落とす)
+        // Hint replacement: return the Subrs number via pop, and the following
+        // callsubr declares the new stems (the stems themselves are dropped)
         if args.len() != 1 {
-          return Err("ヒント置換の引数が合わない".into());
+          return Err(crate::msg!("cff.hint_replacement_mismatch"));
         }
         self.results.push(args[0]);
       }
-      _ => return Err(format!("未対応の OtherSubrs {which}")),
+      _ => return Err(crate::msg!("cff.unsupported_othersubrs", which)),
     }
     Ok(())
   }

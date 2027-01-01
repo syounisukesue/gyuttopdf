@@ -1,7 +1,8 @@
 use crate::*;
 
-// Microsoft Print To PDF などは DescendantFonts と FontDescriptor を
-// 直接辞書で書く。後段は間接オブジェクト前提なので、ここで昇格させる。
+// Microsoft Print to PDF and the like write DescendantFonts and
+// FontDescriptor as direct dictionaries. Later stages assume indirect
+// objects, so promote them here.
 pub(crate) fn promote_direct_font_dicts(doc: &mut Document) {
   let font_ids: Vec<ObjectId> = doc
     .objects
@@ -54,13 +55,13 @@ pub(crate) fn promote_direct_font_dicts(doc: &mut Document) {
   }
 }
 
-/// AcroForm / 注釈の DA が使うフォントと、残すべきコードを集める。
-/// DA のフォントには ASCII 印字可能範囲を、フィールド値の文字も残す。
+/// Collect the fonts used by AcroForm / annotation DA strings and the codes
+/// to keep. DA fonts keep the printable ASCII range and field-value characters.
 pub(crate) fn collect_form_fonts(
   doc: &Document,
 ) -> Result<HashMap<ObjectId, BTreeSet<u8>>, String> {
   let mut result: HashMap<ObjectId, BTreeSet<u8>> = HashMap::new();
-  let catalog = doc.catalog().map_err(|_| "カタログが読めない")?;
+  let catalog = doc.catalog().map_err(|_| crate::msg!("form.catalog_unreadable"))?;
   let acroform = get(doc, catalog, b"AcroForm").and_then(dict_of);
   let dr_fonts: HashMap<Vec<u8>, ObjectId> = acroform
     .and_then(|a| get(doc, a, b"DR"))
@@ -73,13 +74,13 @@ pub(crate) fn collect_form_fonts(
     })
     .unwrap_or_default();
 
-  // DA 文字列 "/F1 12 Tf ..." からフォント名を拾う
+  // Pick the font name out of a DA string like "/F1 12 Tf ...".
   let da_font = |da: &[u8]| -> Option<Vec<u8>> {
     let text = String::from_utf8_lossy(da);
     let mut prev: Option<&str> = None;
     for token in text.split_whitespace() {
       if token == "Tf" {
-        // 2つ前のトークンがフォント名
+        // The token two positions back is the font name.
         return prev.map(|t| t.trim_start_matches('/').as_bytes().to_vec());
       }
       if token.starts_with('/') {
@@ -121,11 +122,11 @@ pub(crate) fn collect_form_fonts(
   for da in &da_strings {
     let Some(name) = da_font(da) else { continue };
     let Some(&font_id) = all_dr_fonts.get(&name) else {
-      return Err("フォームのDAが参照するフォントを特定できないためサブセット化を見送った".into());
+      return Err(crate::msg!("form.da_font_unresolved"));
     };
     result.entry(font_id).or_default().extend(0x20u8..=0x7E);
   }
-  // DA フォントが確定した後に既存入力値のバイト列を全フォームフォントへ足す
+  // Once the DA fonts are settled, add existing field-value bytes to every form font.
   for value in &field_values {
     for codes in result.values_mut() {
       codes.extend(value.iter().copied());
@@ -134,7 +135,7 @@ pub(crate) fn collect_form_fonts(
   Ok(result)
 }
 
-/// サブセット化しなかったフォントも含め、FontFile2 のヒンティングを落とす。
+/// Drop FontFile2 hinting, including for fonts that were not subset.
 pub(crate) fn strip_hinting_all(doc: &mut Document, stats: &mut Stats) {
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
   for id in ids {
@@ -210,7 +211,7 @@ mod tests {
       stats
         .notes
         .iter()
-        .any(|n| n.contains("記入フォーム用フォント1件をサブセット化の対象から外した"))
+        .any(|n| n.contains("--subset-form-fonts"))
     );
 
     let mut stats_sub = Stats::default();
@@ -220,7 +221,7 @@ mod tests {
       stats_sub
         .notes
         .iter()
-        .any(|n| n.contains("フォーム用フォントはASCII範囲と既存の入力値だけ残した"))
+        .any(|n| n.contains("ASCII"))
     );
   }
 }

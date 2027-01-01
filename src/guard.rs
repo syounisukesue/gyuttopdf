@@ -1,8 +1,9 @@
 use crate::*;
 
-// 入力PDFの安全検査・巨大/破損PDF向け上限・出力の自己検証。
-// lopdf は空ユーザーパスワードで自動復号して trailer から /Encrypt を消すため、
-// 暗号化判定は読み込み前の生バイト列で行う。
+// Safety checks for the input PDF, limits for huge or corrupt PDFs, and
+// self-verification of the output. lopdf decrypts with an empty user
+// password automatically and drops /Encrypt from the trailer, so encryption
+// is detected on the raw bytes before loading.
 
 pub(crate) const MAX_STREAM_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_RECURSION_DEPTH: usize = 64;
@@ -10,8 +11,9 @@ pub(crate) const MAX_IMAGE_DIM: u32 = 32_768;
 pub(crate) const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 pub(crate) const MAX_IMAGE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_IMAGE_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
-/// 文書全体で展開する累積バイト数の上限。同じストリームを複数回読む処理があるため、
-/// 1ストリーム上限より十分大きく取る。
+/// Limit on the cumulative decompressed bytes for the whole document. Some
+/// passes read the same stream several times, so this is far above the
+/// per-stream limit.
 pub(crate) const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 static TOTAL_DECOMPRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -23,7 +25,7 @@ pub(crate) fn reset_decompressed_total() {
 fn account_decompressed(n: usize) -> Result<(), String> {
   let total = TOTAL_DECOMPRESSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
   if total > MAX_TOTAL_DECOMPRESSED_BYTES {
-    return Err(format!("文書全体の展開サイズ上限 ({MAX_TOTAL_DECOMPRESSED_BYTES} bytes) を超過"));
+    return Err(crate::msg!("guard.total_limit", MAX_TOTAL_DECOMPRESSED_BYTES));
   }
   Ok(())
 }
@@ -82,7 +84,7 @@ fn starts_with_obj_ref(s: &[u8]) -> bool {
   s.first() == Some(&b'R') && s.get(1).copied().is_none_or(is_pdf_delim_or_ws)
 }
 
-/// ストリーム本体・コメント・文字列リテラルを除いた領域で PDF キーを走査する。
+/// Scan for PDF keys outside stream bodies, comments, and string literals.
 fn scan_outside_streams(bytes: &[u8], mut check: impl FnMut(&[u8]) -> bool) -> bool {
   let mut i = 0;
   let mut paren_depth = 0usize;
@@ -135,7 +137,7 @@ fn scan_outside_streams(bytes: &[u8], mut check: impl FnMut(&[u8]) -> bool) -> b
   false
 }
 
-/// 入力バイト列に /Encrypt 辞書指定があるか。
+/// Whether the input bytes carry an /Encrypt dictionary entry.
 pub(crate) fn input_is_encrypted(bytes: &[u8]) -> bool {
   scan_outside_streams(bytes, |tail| {
     if !tail.starts_with(b"/Encrypt") {
@@ -166,8 +168,9 @@ pub(crate) fn input_has_signature_bytes(bytes: &[u8]) -> bool {
   })
 }
 
-/// PDF を読み込む。暗号化PDFの場合は空ユーザーパスワードまたは --password で復号を試み、
-/// 成功時は「暗号化と権限制限が外れる」旨の警告文字列を添えて返す。
+/// Load a PDF. For an encrypted PDF, try the empty user password or
+/// --password; on success, also return a warning that encryption and
+/// permission restrictions are dropped.
 pub(crate) fn load_pdf_checking_encryption(
   bytes: &[u8],
   password: Option<&str>,
@@ -175,29 +178,28 @@ pub(crate) fn load_pdf_checking_encryption(
   reset_decompressed_total();
   let encrypted = input_is_encrypted(bytes);
   if !encrypted {
-    let doc = load_limited(bytes, None).map_err(|e| format!("PDFを読めない: {e}"))?;
+    let doc = load_limited(bytes, None).map_err(|e| crate::msg!("guard.cannot_read_pdf", e))?;
     return Ok((doc, None));
   }
   let doc = match password {
     Some(pw) => load_limited(bytes, Some(pw))
-      .map_err(|e| format!("暗号化PDFを復号できない (パスワード誤りまたは未対応方式): {e}"))?,
+      .map_err(|e| crate::msg!("guard.cannot_decrypt", e))?,
     None => load_limited(bytes, None).map_err(|_| {
-      "暗号化PDFはパスワードが必要 (--password で指定するか復号してから渡す)".to_string()
+      crate::msg!("guard.password_required")
     })?,
   };
   if doc.is_encrypted() {
-    return Err("暗号化PDFの復号が完了しなかった (--password を確認するか復号してから渡す)".into());
+    return Err(crate::msg!("guard.decrypt_incomplete"));
   }
   let warn = if password.is_some() {
-    "暗号化PDFを指定パスワードで復号して処理した (出力では暗号化と権限制限が外れる)".to_string()
+    crate::msg!("guard.decrypted_with_password")
   } else {
-    "空ユーザーパスワードの暗号化PDFを復号して処理した (出力では暗号化と権限制限が外れる)"
-      .to_string()
+    crate::msg!("guard.decrypted_empty_password")
   };
   Ok((doc, Some(warn)))
 }
 
-// ---------- ストリーム展開サイズ上限 ----------
+// ---------- Stream decompression size limits ----------
 
 struct LimitedWriter {
   buf: Vec<u8>,
@@ -209,7 +211,7 @@ impl Write for LimitedWriter {
   fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
     if self.buf.len().saturating_add(data.len()) > self.limit {
       self.exceeded = true;
-      return Err(std::io::Error::other("展開サイズ上限を超過"));
+      return Err(std::io::Error::other(crate::msg!("guard.decompressed_limit")));
     }
     self.buf.extend_from_slice(data);
     Ok(data.len())
@@ -220,7 +222,7 @@ impl Write for LimitedWriter {
   }
 }
 
-/// Brotli ストリームを上限バイト数以内で展開する。
+/// Decompress a Brotli stream within a byte limit.
 pub(crate) fn decompress_brotli_limited(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
   let mut writer = LimitedWriter {
     buf: Vec::new(),
@@ -233,26 +235,26 @@ pub(crate) fn decompress_brotli_limited(data: &[u8], max_bytes: usize) -> Result
       account_decompressed(writer.buf.len())?;
       Ok(writer.buf)
     }
-    Err(_) if writer.exceeded => Err(format!("展開サイズ上限 ({max_bytes} bytes) を超過")),
-    Err(e) => Err(format!("Brotli展開に失敗: {e}")),
+    Err(_) if writer.exceeded => Err(crate::msg!("guard.decompressed_limit_bytes", max_bytes)),
+    Err(e) => Err(crate::msg!("guard.brotli_failed", e)),
   }
 }
 
-/// PDF ストリームを上限バイト数以内で展開する。
-/// lopdf の上限付き展開はフィルターの各段と Predictor 適用後に上限を効かせる。
-/// 文書全体の累積展開量もここで数える。
+/// Decompress a PDF stream within a byte limit. lopdf applies the limit at
+/// each filter stage and after the Predictor. The document-wide cumulative
+/// decompressed total is also counted here.
 pub(crate) fn decompress_stream_limited(
   stream: &Stream,
   max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
   let plain = stream
     .decompressed_content_with_limit(max_bytes)
-    .map_err(|e| format!("ストリーム展開に失敗: {e}"))?;
+    .map_err(|e| crate::msg!("guard.stream_decompress_failed", e))?;
   account_decompressed(plain.len())?;
   Ok(plain)
 }
 
-// ---------- 出力の自己検証 ----------
+// ---------- Output self-verification ----------
 
 pub(crate) struct InputSnapshot {
   pub(crate) page_count: usize,
@@ -343,12 +345,13 @@ fn form_fields(doc: &Document) -> Vec<(String, String)> {
   out
 }
 
-// 画像の描画回数を数える。資源エントリ数を数えると、未使用画像の
-// 剪定、共有資源の統合、同一オブジェクト統合で正当に減って誤判定する。
-// Do 演算子で画像名を引く回数なら、資源の持ち方の変化に左右されない。
-// 名前が画像かどうかは文書全体の XObject エントリで判定する。
-// 同名で種類が違う資源がある場合は多めに数えるが、入力と出力で
-// 同じ基準になる。インライン画像も描画として数える。
+// Count image draw calls. Counting resource entries would drop legitimately
+// when unused images are pruned, shared resources merged, or identical
+// objects deduplicated, causing false alarms. Counting Do operators that
+// name an image is unaffected by how resources are organized. Whether a
+// name is an image is judged from the XObject entries of the whole
+// document. Resources sharing a name across kinds are overcounted, but the
+// same yardstick applies to input and output. Inline images also count.
 fn image_refs(doc: &Document) -> usize {
   let mut image_names: HashSet<Vec<u8>> = HashSet::new();
   for obj in doc.objects.values() {
@@ -369,8 +372,8 @@ fn image_refs(doc: &Document) -> usize {
       }
     }
   }
-  // ページ、Form、パターン、Type3 の内容流に加え、Subtype の無い
-  // 注釈外観ストリームも対象にする
+  // Besides page, Form, pattern, and Type3 content streams, also cover
+  // annotation appearance streams, which have no Subtype.
   let mut stream_ids: Vec<ObjectId> = collect_contexts(doc)
     .iter()
     .map(|c| c.stream_id)
@@ -441,8 +444,9 @@ fn has_parent_tree(doc: &Document) -> bool {
 }
 
 fn normalize_text(s: &str) -> String {
-  // 描画コマンド短縮で TJ の間隔調整が変わると、抽出器が空白を入れる位置も変わる。
-  // 空白の有無はテキストの欠落ではないため、空白を除いて比べる。
+  // Shortening drawing commands changes TJ spacing adjustments, which moves
+  // where extractors insert spaces. Presence or absence of spaces is not
+  // lost text, so compare with whitespace removed.
   s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
@@ -491,7 +495,7 @@ fn count_dangling_refs(doc: &Document) -> usize {
   dangling.len()
 }
 
-/// 変換前の文書から検証基準となるスナップショットを採取する。
+/// Take the snapshot of the pre-conversion document used as the verification baseline.
 pub(crate) fn capture_snapshot(doc: &Document) -> InputSnapshot {
   let pages = doc.get_pages();
   let page_texts = pages
@@ -514,31 +518,31 @@ pub(crate) fn capture_snapshot(doc: &Document) -> InputSnapshot {
 fn verify_core_structure(doc: &Document, expected_pages: usize) -> Result<(), String> {
   let catalog = doc
     .catalog()
-    .map_err(|_| "出力PDFのCatalogが読めない".to_string())?;
+    .map_err(|_| crate::msg!("guard.output_catalog_unreadable"))?;
   let pages_id = catalog
     .get(b"Pages")
     .and_then(|o| o.as_reference())
-    .map_err(|_| "出力PDFのPages参照が壊れている".to_string())?;
+    .map_err(|_| crate::msg!("guard.output_pages_ref_broken"))?;
   if !doc.objects.contains_key(&pages_id) {
-    return Err("出力PDFのPagesオブジェクトが存在しない".into());
+    return Err(crate::msg!("guard.output_pages_missing"));
   }
   let pages = doc.get_pages();
   if pages.len() != expected_pages {
-    return Err(format!(
-      "ページ数が一致しない (入力 {} -> 出力 {})",
+    return Err(crate::msg!(
+      "guard.page_count_mismatch",
       expected_pages,
       pages.len()
     ));
   }
   for (&page_num, &page_id) in &pages {
     let Some(page_dict) = doc.objects.get(&page_id).and_then(dict_of) else {
-      return Err(format!("ページ{page_num}の辞書が存在しない"));
+      return Err(crate::msg!("guard.page_dict_missing", page_num));
     };
     if let Ok(contents) = page_dict.get(b"Contents") {
       match contents {
         Object::Reference(id) => {
           let Some(obj) = doc.objects.get(id) else {
-            return Err(format!("ページ{page_num}のContents参照が切れている"));
+            return Err(crate::msg!("guard.page_contents_ref_broken", page_num));
           };
           match obj {
             Object::Stream(_) => {}
@@ -547,11 +551,11 @@ fn verify_core_structure(doc: &Document, expected_pages: usize) -> Result<(), St
                 if let Ok(cid) = item.as_reference()
                   && !doc.objects.get(&cid).is_some_and(|o| o.as_stream().is_ok())
                 {
-                  return Err(format!("ページ{page_num}のContents配列参照が切れている"));
+                  return Err(crate::msg!("guard.page_contents_array_ref_broken", page_num));
                 }
               }
             }
-            _ => return Err(format!("ページ{page_num}のContents型が不正")),
+            _ => return Err(crate::msg!("guard.page_contents_bad_type", page_num)),
           }
         }
         Object::Array(arr) => {
@@ -559,7 +563,7 @@ fn verify_core_structure(doc: &Document, expected_pages: usize) -> Result<(), St
             if let Ok(cid) = item.as_reference()
               && !doc.objects.get(&cid).is_some_and(|o| o.as_stream().is_ok())
             {
-              return Err(format!("ページ{page_num}のContents配列参照が切れている"));
+              return Err(crate::msg!("guard.page_contents_array_ref_broken", page_num));
             }
           }
         }
@@ -570,7 +574,7 @@ fn verify_core_structure(doc: &Document, expected_pages: usize) -> Result<(), St
   Ok(())
 }
 
-/// 保存後のバイト列を再読込し、ページ数・参照整合・テキスト抽出を照合する。
+/// Reload the saved bytes and check page count, reference integrity, and text extraction.
 pub(crate) fn verify_output(
   before: &InputSnapshot,
   out_bytes: &[u8],
@@ -578,34 +582,35 @@ pub(crate) fn verify_output(
 ) -> Result<(), String> {
   let flattened = vopts.flattened;
   let out_doc =
-    load_limited(out_bytes, None).map_err(|e| format!("出力PDFを再読込できない: {e}"))?;
+    load_limited(out_bytes, None).map_err(|e| crate::msg!("guard.output_reload_failed", e))?;
   verify_core_structure(&out_doc, before.page_count)?;
   let out_dangling = count_dangling_refs(&out_doc);
   if out_dangling > before.dangling_refs {
-    return Err(format!(
-      "切れたオブジェクト参照が増えた (入力 {} -> 出力 {})",
-      before.dangling_refs, out_dangling
+    return Err(crate::msg!(
+      "guard.dangling_refs_increased",
+      before.dangling_refs,
+      out_dangling
     ));
   }
-  // 構造不変条件。オプションで正当に減るものは対象から外す
+  // Structural invariants. Things an option legitimately reduces are excluded.
   if !flattened && !vopts.strip_annotations {
     let out_annots = annot_counts(&out_doc);
     if out_annots != before.annot_counts {
-      return Err("注釈の種類ごとの件数が一致しない".into());
+      return Err(crate::msg!("guard.annot_counts_mismatch"));
     }
     if form_fields(&out_doc) != before.form_fields {
-      return Err("フォームのフィールド名または値が一致しない".into());
+      return Err(crate::msg!("guard.form_fields_mismatch"));
     }
   }
-  // 注釈除去では注釈外観の画像描画が正当に減る
+  // Stripping annotations legitimately reduces appearance image draws.
   if !vopts.strip_annotations && image_refs(&out_doc) < before.image_refs {
-    return Err("画像の描画回数が減った".into());
+    return Err(crate::msg!("guard.image_draws_decreased"));
   }
   if outline_dests(&out_doc) < before.outline_dests {
-    return Err("アウトラインの宛先が減った".into());
+    return Err(crate::msg!("guard.outline_dests_decreased"));
   }
   if before.has_parent_tree && !vopts.strip_structure && !has_parent_tree(&out_doc) {
-    return Err("構造ツリーの ParentTree が失われた".into());
+    return Err(crate::msg!("guard.parent_tree_lost"));
   }
   let out_pages: Vec<u32> = out_doc.get_pages().keys().copied().collect();
   for (idx, (&page_num, expected)) in out_pages.iter().zip(before.page_texts.iter()).enumerate() {
@@ -616,27 +621,27 @@ pub(crate) fn verify_output(
     let out_text = out_doc
       .extract_text(&[page_num])
       .map(|t| normalize_text(&t))
-      .map_err(|e| format!("ページ{}のテキスト抽出に失敗: {e}", idx + 1))?;
+      .map_err(|e| crate::msg!("guard.page_text_extract_failed", idx + 1, e))?;
     if flattened {
       if out_text.len() < in_text.len() {
-        return Err(format!(
-          "ページ{}の抽出テキストが減った ({} -> {} bytes)",
+        return Err(crate::msg!(
+          "guard.page_text_shrunk",
           idx + 1,
           in_text.len(),
           out_text.len()
         ));
       }
     } else if out_text != *in_text {
-      return Err(format!("ページ{}の抽出テキストが一致しない", idx + 1));
+      return Err(crate::msg!("guard.page_text_mismatch", idx + 1));
     }
   }
   Ok(())
 }
 
-/// Ghostscript 再蒸留結果の最小自己検証 (再読込・ページ数・構造整合)。
+/// Minimal self-verification of Ghostscript redistillation output (reload, page count, structure).
 pub(crate) fn verify_gs_output(before: &InputSnapshot, out_bytes: &[u8]) -> Result<(), String> {
   let out_doc =
-    load_limited(out_bytes, None).map_err(|e| format!("gs出力PDFを再読込できない: {e}"))?;
+    load_limited(out_bytes, None).map_err(|e| crate::msg!("guard.gs_output_reload_failed", e))?;
   verify_core_structure(&out_doc, before.page_count)
 }
 
@@ -677,7 +682,7 @@ mod tests {
 
   #[test]
   fn image_refs_counts_draw_calls_not_resource_entries() {
-    // 資源エントリが1件でも Do が2回なら描画回数は2。未使用エントリは数えない
+    // One resource entry drawn by two Do operators counts as two draws; unused entries do not count.
     let mut doc = Document::with_version("1.7");
     let img = |doc: &mut Document| doc.add_object(Stream::new(
       dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
@@ -719,7 +724,7 @@ mod tests {
     s.set_plain_content(payload.clone());
     assert!(decompress_stream_limited(&s, 1024).is_err());
 
-    // 複数フィルターでも各段で上限が効く
+    // The limit applies at each stage of a multi-filter chain.
     let double = flate(&flate(&payload));
     let multi = Stream::new(
       dictionary! { "Filter" => vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"FlateDecode".to_vec())] },
@@ -727,7 +732,7 @@ mod tests {
     );
     assert!(decompress_stream_limited(&multi, 1024).is_err());
     assert_eq!(decompress_stream_limited(&multi, 8192).unwrap().len(), 4096);
-    // DecodeParms の Predictor 付きでも上限が効く
+    // The limit also applies with a DecodeParms Predictor.
     let mut rows = Vec::new();
     for _ in 0..64 {
       rows.push(0u8);

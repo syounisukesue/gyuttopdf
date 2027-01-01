@@ -1,8 +1,10 @@
 use crate::*;
 
-// 描画コマンド書き換え後の読み戻し等価検証と数値リテラル最短表記化。
+// Read-back equivalence verification after rewriting drawing commands, and
+// shortest-form numeric literals.
 
-/// 色設定演算子と矩形短縮の差を除いて、2つの演算子列が同じかどうか。
+/// Whether two operator sequences are the same apart from color-setting
+/// operators and rectangle shortening.
 pub(crate) fn operations_equivalent(a: &[Operation], b: &[Operation]) -> bool {
   let ca = canonical_operations(a);
   let cb = canonical_operations(b);
@@ -120,7 +122,8 @@ pub(crate) fn objects_equivalent(a: &Object, b: &Object) -> bool {
   }
 }
 
-/// 文字列・16進文字列・名前・コメント外にある数値トークンの先頭 0 (`0.5` -> `.5`, `-0.5` -> `-.5`) を削る。
+/// Strip the leading 0 of numeric tokens outside strings, hex strings, names, and
+/// comments (`0.5` -> `.5`, `-0.5` -> `-.5`).
 pub(crate) fn shorten_numeric_literals(data: &[u8]) -> Vec<u8> {
   let is_delim = |b: u8| b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b);
   let mut out = Vec::with_capacity(data.len());

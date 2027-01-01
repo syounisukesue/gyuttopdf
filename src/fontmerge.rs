@@ -1,10 +1,10 @@
 use crate::*;
 
-// 各 Type0 の CID は変えず、グリフの和集合を持つファイルを1つ作り、
-// CIDToGIDMap を新しい GID へ向け直す。コンテンツには触らない。
-// グリフの同一性はアウトラインのバイト列 (複合グリフは部品 GID を統合後の
-// 番号へ書き換えたもの) と送り幅・lsb で判定し、ToUnicode には頼らない。
-// subset_fonts の後で呼ぶ想定。先に呼んでも CIDToGIDMap の指すグリフは保持する。
+// Keep each Type0 CID unchanged, build one file holding the union of
+// glyphs, and point CIDToGIDMap at the new GIDs. Content is untouched.
+// Glyph identity is judged by the outline bytes (for composite glyphs,
+// with component GIDs rewritten to post-merge numbers) plus advance width and lsb; ToUnicode is not relied on.
+// Meant to be called after subset_fonts. Even if called first, glyphs referenced by CIDToGIDMap are kept.
 
 struct Entry {
   descendant: ObjectId,
@@ -18,7 +18,7 @@ struct Entry {
 type Parsed = (BTreeMap<[u8; 4], Vec<u8>>, Vec<(Vec<u8>, u16, i16)>);
 
 fn strip_subset_tag(name: &[u8]) -> &[u8] {
-  // ABCDEF+Name 形式の接頭辞を落とす
+  // Strip an ABCDEF+Name style prefix
   if name.len() > 7 && name[6] == b'+' && name[..6].iter().all(|c| c.is_ascii_uppercase()) {
     &name[7..]
   } else {
@@ -47,9 +47,10 @@ pub(crate) fn merge_font_subsets(doc: &mut Document, stats: &mut Stats) -> usize
     }
     match merge_group(doc, &ids, stats) {
       Ok(n) => merged_count += n,
-      Err(reason) => stats.notes.push(format!(
-        "フォント {} のサブセット統合を見送った: {reason}",
-        String::from_utf8_lossy(&base)
+      Err(reason) => stats.notes.push(crate::msg!(
+        "fontmerge.merge_skipped",
+        String::from_utf8_lossy(&base),
+        reason
       )),
     }
   }
@@ -65,53 +66,59 @@ fn collect_entry(doc: &Document, type0: ObjectId) -> Result<Entry, String> {
     .objects
     .get(&type0)
     .and_then(dict_of)
-    .ok_or("辞書でない")?;
+    .ok_or(crate::msg!("fontmerge.not_a_dictionary"))?;
   if !matches!(
     get_name(doc, font, b"Encoding"),
     Some(b"Identity-H") | Some(b"Identity-V")
   ) {
-    return Err("Encoding が Identity でない".into());
+    return Err(crate::msg!("fontmerge.encoding_not_identity"));
   }
   let descendants = get(doc, font, b"DescendantFonts")
     .and_then(|o| o.as_array().ok())
-    .ok_or("DescendantFonts がない")?;
+    .ok_or(crate::msg!("fontmerge.no_descendant_fonts"))?;
   if descendants.len() != 1 {
-    return Err("子孫フォントが1つでない".into());
+    return Err(crate::msg!("fontmerge.descendant_count_not_one"));
   }
   let descendant = descendants[0]
     .as_reference()
-    .map_err(|_| "子孫が間接でない")?;
+    .map_err(|_| crate::msg!("fontmerge.descendant_not_indirect"))?;
   let desc = doc
     .objects
     .get(&descendant)
     .and_then(dict_of)
-    .ok_or("子孫が読めない")?;
+    .ok_or(crate::msg!("fontmerge.descendant_unreadable"))?;
   if get_name(doc, desc, b"Subtype") != Some(b"CIDFontType2".as_slice()) {
-    return Err("CIDFontType2 でない".into());
+    return Err(crate::msg!("fontmerge.not_cidfonttype2"));
   }
-  let descriptor = dict_ref(desc, b"FontDescriptor").ok_or("FontDescriptor がない")?;
+  let descriptor =
+    dict_ref(desc, b"FontDescriptor").ok_or(crate::msg!("fontmerge.no_font_descriptor"))?;
   let descriptor_dict = doc
     .objects
     .get(&descriptor)
     .and_then(dict_of)
-    .ok_or("読めない")?;
-  let file = dict_ref(descriptor_dict, b"FontFile2").ok_or("FontFile2 がない")?;
+    .ok_or(crate::msg!("fontmerge.font_descriptor_unreadable"))?;
+  let file =
+    dict_ref(descriptor_dict, b"FontFile2").ok_or(crate::msg!("fontmerge.no_fontfile2"))?;
   let stream = doc
     .objects
     .get(&file)
     .and_then(|o| o.as_stream().ok())
-    .ok_or("ストリームでない")?;
-  let font_bytes = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| "解凍できない")?;
+    .ok_or(crate::msg!("fontmerge.not_a_stream"))?;
+  let font_bytes = stream
+    .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+    .map_err(|_| crate::msg!("fontmerge.decompress_failed"))?;
   let mut old_len = stream.content.len();
   let cid_map = match desc.get(b"CIDToGIDMap") {
-    Err(_) => Vec::new(), // Identity (後でグリフ数から作る)
+    Err(_) => Vec::new(), // Identity (built later from the glyph count)
     Ok(obj) => {
-      let (_, resolved) = deref(doc, obj).ok_or("CIDToGIDMap が読めない")?;
+      let (_, resolved) = deref(doc, obj).ok_or(crate::msg!("fontmerge.cidtogidmap_unreadable"))?;
       match resolved {
         Object::Name(n) if n == b"Identity" => Vec::new(),
         Object::Stream(s) => {
           old_len += s.content.len();
-          let data = s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| "解凍できない")?;
+          let data = s
+            .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+            .map_err(|_| crate::msg!("fontmerge.decompress_failed"))?;
           data
             .as_chunks::<2>()
             .0
@@ -119,7 +126,7 @@ fn collect_entry(doc: &Document, type0: ObjectId) -> Result<Entry, String> {
             .map(|p| u16::from_be_bytes(*p))
             .collect()
         }
-        _ => return Err("CIDToGIDMap の形式が不明".into()),
+        _ => return Err(crate::msg!("fontmerge.cidtogidmap_unknown_format")),
       }
     }
   };
@@ -163,11 +170,11 @@ fn merge_group(doc: &mut Document, ids: &[ObjectId], stats: &mut Stats) -> Resul
     return Ok(0);
   }
   if shared_outside(doc, &entries) {
-    return Err("群の外とフォントファイルか FontDescriptor を共有している".into());
+    return Err(crate::msg!("fontmerge.shared_outside_group"));
   }
   let parsed: Vec<Parsed> = entries
     .iter()
-    .map(|e| parse_font(&e.font).ok_or("TrueType として読めない"))
+    .map(|e| parse_font(&e.font).ok_or(crate::msg!("fontmerge.not_truetype")))
     .collect::<Result<_, _>>()?;
   for (entry, p) in entries.iter_mut().zip(&parsed) {
     if entry.cid_map.is_empty() {
@@ -195,7 +202,7 @@ fn merge_group(doc: &mut Document, ids: &[ObjectId], stats: &mut Stats) -> Resul
     })
     .sum();
   if new_len >= old_len {
-    return Err(format!("小さくならない ({old_len} → {new_len} bytes)"));
+    return Err(crate::msg!("fontmerge.not_smaller", old_len, new_len));
   }
   let target_file = entries[0].file;
   let merged_len = merged_font.len();
@@ -296,7 +303,7 @@ struct Merger<'a> {
 impl Merger<'_> {
   fn add(&mut self, font: usize, gid: u16, depth: usize) -> Result<u16, String> {
     if depth > 16 {
-      return Err("複合グリフの入れ子が深すぎる".into());
+      return Err(crate::msg!("fontmerge.composite_too_deep"));
     }
     if let Some(&new) = self.memo.get(&(font, gid)) {
       return Ok(new);
@@ -306,14 +313,14 @@ impl Merger<'_> {
       .get(font)
       .and_then(|p| p.1.get(gid as usize))
       .cloned()
-      .ok_or("GID が範囲外")?;
+      .ok_or(crate::msg!("fontmerge.gid_out_of_range"))?;
     let normalized = self.normalize(font, &data, depth)?;
     let key = (normalized, adv, lsb);
     let new = match self.index.get(&key) {
       Some(&id) => id,
       None => {
         if self.glyphs.len() >= 0x10000 {
-          return Err("統合後のグリフ数が多すぎる".into());
+          return Err(crate::msg!("fontmerge.too_many_glyphs"));
         }
         let id = self.glyphs.len() as u16;
         self.glyphs.push(key.clone());
@@ -336,8 +343,8 @@ impl Merger<'_> {
     let mut out = data.to_vec();
     let mut pos = 10usize;
     loop {
-      let flags = be16(&out, pos).ok_or("複合グリフが壊れている")?;
-      let component = be16(&out, pos + 2).ok_or("複合グリフが壊れている")?;
+      let flags = be16(&out, pos).ok_or(crate::msg!("fontmerge.composite_broken"))?;
+      let component = be16(&out, pos + 2).ok_or(crate::msg!("fontmerge.composite_broken"))?;
       let new = self.add(font, component, depth + 1)?;
       out[pos + 2..pos + 4].copy_from_slice(&new.to_be_bytes());
       pos += 4 + if flags & 1 != 0 { 4 } else { 2 };
@@ -351,7 +358,7 @@ impl Merger<'_> {
         break;
       }
       if pos >= out.len() {
-        return Err("複合グリフが壊れている".into());
+        return Err(crate::msg!("fontmerge.composite_broken"));
       }
     }
     Ok(out)
@@ -396,16 +403,22 @@ fn assemble_font(parsed: &[Parsed], glyphs: &[(Vec<u8>, u16, i16)]) -> Result<Ve
     b"GPOS", b"GSUB", b"GDEF", b"kern", b"vmtx", b"vhea", b"CFF ",
   ] {
     if parsed.iter().any(|p| p.0.contains_key(tag)) {
-      return Err(format!("{} テーブルがある", String::from_utf8_lossy(tag)));
+      return Err(crate::msg!(
+        "fontmerge.table_present",
+        String::from_utf8_lossy(tag)
+      ));
     }
   }
   let upem = |p: &Parsed| p.0.get(b"head").and_then(|h| be16(h, 18));
   if parsed.iter().any(|p| upem(p) != upem(first)) {
-    return Err("unitsPerEm が違う".into());
+    return Err(crate::msg!("fontmerge.units_per_em_differs"));
   }
   for tag in [b"fpgm", b"prep", b"cvt ", b"gasp", b"OS/2"] {
     if parsed.iter().any(|p| p.0.get(tag) != first.0.get(tag)) {
-      return Err(format!("{} テーブルが違う", String::from_utf8_lossy(tag)));
+      return Err(crate::msg!(
+        "fontmerge.table_differs",
+        String::from_utf8_lossy(tag)
+      ));
     }
   }
   let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
@@ -423,7 +436,10 @@ fn assemble_font(parsed: &[Parsed], glyphs: &[(Vec<u8>, u16, i16)]) -> Result<Ve
       b"name" | b"head" | b"maxp" | b"hhea" => tables.insert(*tag, data.clone()),
       _ => {
         if parsed.iter().any(|p| p.0.get(tag) != Some(data)) {
-          return Err(format!("{} テーブルが違う", String::from_utf8_lossy(tag)));
+          return Err(crate::msg!(
+            "fontmerge.table_differs",
+            String::from_utf8_lossy(tag)
+          ));
         }
         tables.insert(*tag, data.clone())
       }
@@ -448,8 +464,8 @@ fn assemble_font(parsed: &[Parsed], glyphs: &[(Vec<u8>, u16, i16)]) -> Result<Ve
   if let Some(head) = tables.get_mut(b"head")
     && head.len() >= 54
   {
-    head[8..12].copy_from_slice(&[0, 0, 0, 0]); // checkSumAdjustment は後で
-    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // loca は long 形式
+    head[8..12].copy_from_slice(&[0, 0, 0, 0]); // checkSumAdjustment comes later
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // loca is in long format
   }
   if let Some(maxp) = tables.get_mut(b"maxp")
     && maxp.len() >= 6

@@ -1,15 +1,15 @@
 use crate::*;
 
-// ---------- 単純フォントのCID変換 ----------
+// ---------- Simple-font CID conversion ----------
 //
-// Office系PDFでは、CIDフォントと単純フォント (WinAnsi等のTrueType) が
-// 同じ FontFile2 を共有することが多い。単純フォント側が残ると、
-// サブセット化でグリフが消えて文字が欠けるため、そのファイルには触れない。
-// そこで単純フォントを Type0 (CID) フォントへ変換してからサブセット化する。
+// In Office-generated PDFs, a CID font and a simple font (TrueType with
+// WinAnsi or similar) often share one FontFile2. If the simple font
+// remains, subsetting would erase glyphs and drop characters, so the file cannot be touched.
+// So convert the simple font to a Type0 (CID) font first, then subset it.
 //
-// CIDには元の1バイトコードをそのまま使う。コンテンツストリームの文字列を
-// 2バイト化し、コード→GID の対応は子孫フォントの CIDToGIDMap に入れる。
-// 文字の抽出用に ToUnicode も作り直す。
+// The original 1-byte code is used as the CID. Content stream strings
+// become 2-byte, and the code -> GID mapping goes into the descendant font's CIDToGIDMap.
+// ToUnicode is also rebuilt for text extraction.
 
 pub(crate) struct CtxOps {
   pub(crate) stream_id: ObjectId,
@@ -19,15 +19,15 @@ pub(crate) struct CtxOps {
 }
 
 pub(crate) enum SimpleEncoding {
-  /// コード→Unicode表 (WinAnsi / MacRoman / PDFDoc)
+  /// Code -> Unicode table (WinAnsi / MacRoman / PDFDoc)
   Table(fn(u8) -> Option<u32>),
-  /// StandardEncoding (グリフ名)
+  /// StandardEncoding (glyph names)
   Standard,
-  /// MacExpertEncoding (グリフ名)
+  /// MacExpertEncoding (glyph names)
   MacExpert,
-  /// Differences (基底 + 上書き)。基底が None なら上書き以外は不明。
+  /// Differences (base + overrides). If the base is None, anything but the overrides is unknown.
   Differences(Option<Box<SimpleEncoding>>, HashMap<u8, Vec<u8>>),
-  /// Encoding なし (シンボリックフォント)
+  /// No Encoding (symbolic font)
   Symbolic,
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn simple_encoding(doc: &Document, font: &Dictionary) -> Option<Simpl
   Some(SimpleEncoding::Differences(base, diffs))
 }
 
-/// コードについて (GID, Unicode列) を決める。決まらなければ None。
+/// Decide (GID, Unicode sequence) for a code. None if it cannot be decided.
 pub(crate) fn resolve_code(
   enc: &SimpleEncoding,
   ttf: &TtfInfo,
@@ -183,8 +183,8 @@ pub(crate) fn build_tounicode(map: &BTreeMap<u8, Vec<u32>>) -> Vec<u8> {
   s.into_bytes()
 }
 
-/// 使われている単純フォントを Type0 へ変換する。
-/// 変換したフォントIDの集合を返す。コンテンツストリームも書き換える。
+/// Convert used simple fonts to Type0.
+/// Returns the set of converted font IDs. Content streams are rewritten too.
 pub(crate) fn convert_simple_fonts(
   doc: &mut Document,
   ctx_ops: &mut [CtxOps],
@@ -192,8 +192,8 @@ pub(crate) fn convert_simple_fonts(
   protected_fonts: &HashSet<ObjectId>,
   stats: &mut Stats,
 ) -> HashSet<ObjectId> {
-  // 同じストリームが複数の資源辞書で使われ、フォント名の解決先が
-  // 食い違う場合は、文字列の書き換えを安全に行えないので変換しない。
+  // If one stream is used with several resource dictionaries and font
+  // names resolve differently, strings cannot be rewritten safely, so do not convert.
   {
     let mut by_stream: HashMap<ObjectId, HashMap<Vec<u8>, ObjectId>> = HashMap::new();
     for ctx in ctx_ops.iter() {
@@ -206,7 +206,7 @@ pub(crate) fn convert_simple_fonts(
         {
           stats
             .notes
-            .push("資源辞書でフォント名の解決先が食い違うため単純フォント変換を見送った".into());
+            .push(crate::msg!("simple_font.resource_name_conflict"));
           return HashSet::new();
         }
       }
@@ -231,7 +231,7 @@ pub(crate) fn convert_simple_fonts(
     return converted;
   }
 
-  // コンテンツストリームの文字列を2バイト化する
+  // Make content stream strings 2-byte
   let mut new_streams: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
   for ctx in ctx_ops.iter_mut() {
     let fonts = resource_map(doc, ctx.resources.as_ref(), b"Font");
@@ -283,7 +283,7 @@ pub(crate) fn convert_simple_fonts(
     }
   }
   for (stream_id, encoded) in new_streams {
-    // 読み戻して演算子数が保たれることを確かめる
+    // Read back and check that the operator count is preserved
     let reparsed = Content::decode_strict(&encoded).ok().map(|c| c.operations);
     let expected = ctx_ops
       .iter()
@@ -292,7 +292,7 @@ pub(crate) fn convert_simple_fonts(
     if reparsed.map(|o| o.len()) != expected {
       stats
         .notes
-        .push("単純フォント変換で文字列を書き換えられないストリームがあった".into());
+        .push(crate::msg!("simple_font.stream_not_rewritable"));
       continue;
     }
     if let Some(stream) = doc
@@ -315,7 +315,7 @@ pub(crate) fn expand_codes(bytes: &[u8]) -> Vec<u8> {
   out
 }
 
-/// Ok(true): 変換した。Ok(false): 対象外。Err: 変換を見送った理由。
+/// Ok(true): converted. Ok(false): out of scope. Err: reason conversion was skipped.
 pub(crate) fn convert_one_simple_font(
   doc: &mut Document,
   font_id: ObjectId,
@@ -326,7 +326,7 @@ pub(crate) fn convert_one_simple_font(
     .get(&font_id)
     .and_then(dict_of)
     .cloned()
-    .ok_or("フォント辞書が読めない")?;
+    .ok_or(crate::msg!("simple_font.font_dict_unreadable"))?;
   if get_name(doc, &font, b"Subtype") != Some(b"TrueType".as_slice()) {
     return Ok(false);
   }
@@ -345,29 +345,30 @@ pub(crate) fn convert_one_simple_font(
     .ok()
     .and_then(|o| o.as_reference().ok())
   else {
-    return Ok(false); // 埋め込まれていないフォントは変換しても縮まない
+    return Ok(false); // a non-embedded font would not shrink by conversion
   };
   let Some(encoding) = simple_encoding(doc, &font) else {
-    return Err("符号化が分からない単純フォントの変換を見送った".into());
+    return Err(crate::msg!("simple_font.unknown_encoding_skipped"));
   };
   let Some(original_tounicode) = parse_tounicode(doc, &font) else {
-    return Err("ToUnicodeを読めない単純フォントの変換を見送った".into());
+    return Err(crate::msg!("simple_font.tounicode_unreadable_skipped"));
   };
   let font_bytes = doc
     .objects
     .get(&font_file_id)
     .and_then(|o| o.as_stream().ok())
-    .and_then(|s| s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok())
-    .ok_or("FontFile2を読めない")?;
-  let ttf = parse_ttf(&font_bytes).ok_or("フォントファイルを読めない")?;
+    .and_then(|s| {
+      s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+        .ok()
+    })
+    .ok_or(crate::msg!("simple_font.fontfile2_unreadable"))?;
+  let ttf = parse_ttf(&font_bytes).ok_or(crate::msg!("simple_font.font_file_unreadable"))?;
 
   let mut cid_to_gid: BTreeMap<u8, u16> = BTreeMap::new();
   let mut tounicode: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
   for &code in codes {
     let Some((gid, unicode)) = resolve_code(&encoding, &ttf, code) else {
-      return Err(format!(
-        "コード {code} のグリフを特定できない単純フォントの変換を見送った"
-      ));
+      return Err(crate::msg!("simple_font.glyph_unidentified_skipped", code));
     };
     cid_to_gid.insert(code, gid);
     let unicode = original_tounicode
@@ -379,7 +380,7 @@ pub(crate) fn convert_one_simple_font(
     }
   }
 
-  // 幅: Widths / FirstChar から引く。無ければ MissingWidth。
+  // Widths: look up from Widths / FirstChar, else MissingWidth.
   let first_char = get_i64(doc, &font, b"FirstChar").unwrap_or(0);
   let widths: Vec<f64> = get(doc, &font, b"Widths")
     .and_then(|o| o.as_array().ok())
@@ -398,7 +399,7 @@ pub(crate) fn convert_one_simple_font(
     missing_width
   };
 
-  // 子孫フォント (CIDFontType2) を作る
+  // Build the descendant font (CIDFontType2)
   let base_font = font
     .get(b"BaseFont")
     .cloned()
@@ -462,9 +463,9 @@ pub(crate) fn convert_one_simple_font(
     Some(doc.add_object(Stream::new(Dictionary::new(), build_tounicode(&tounicode))))
   };
 
-  // 元のフォント辞書を Type0 へ書き換える
+  // Rewrite the original font dictionary as Type0
   let Some(font_dict) = doc.objects.get_mut(&font_id).and_then(dict_of_mut) else {
-    return Err("フォント辞書を書き換えられない".into());
+    return Err(crate::msg!("simple_font.font_dict_not_rewritable"));
   };
   for key in [
     b"Encoding".as_slice(),

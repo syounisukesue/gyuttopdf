@@ -1,7 +1,7 @@
 use crate::*;
 
-/// 厳密解析に失敗するコンテンツストリームから、フォント選択と
-/// 文字列だけを拾う走査。書き換えには使わず、使用グリフの収集専用。
+/// A scan that picks up only font selections and strings from a content
+/// stream that fails strict parsing. Used only to collect used glyphs, never to rewrite.
 pub(crate) fn fallback_collect(
   doc: &Document,
   ctx: &Context,
@@ -42,7 +42,7 @@ pub(crate) fn fallback_collect(
         }
       }
       b'(' => {
-        // 文字列 (入れ子とエスケープあり)
+        // String (with nesting and escapes)
         let mut depth = 1;
         let mut bytes = Vec::new();
         i += 1;
@@ -100,7 +100,7 @@ pub(crate) fn fallback_collect(
       }
       b'<' => {
         if data.get(i + 1) == Some(&b'<') {
-          // 辞書は読み飛ばす (入れ子対応)
+          // Skip dictionaries (nesting-aware)
           let mut depth = 0;
           while i + 1 < data.len() {
             if &data[i..i + 2] == b"<<" {
@@ -146,8 +146,8 @@ pub(crate) fn fallback_collect(
         }
       }
       b'[' => {
-        stack.push(Tok::Other); // 配列開始の目印は Other で代用し、']' で集める
-        // 目印を区別するため、直後に特別な名前を積む
+        stack.push(Tok::Other); // Other stands in as the array-start marker; collected at ']'
+        // Push a special name right after it so the marker can be told apart
         stack.push(Tok::Name(b"\x00array".to_vec()));
         i += 1;
       }
@@ -179,7 +179,7 @@ pub(crate) fn fallback_collect(
         i += 1;
       }
       _ => {
-        // 数値か演算子
+        // Number or operator
         let start = i;
         while i < data.len()
           && !data[i].is_ascii_whitespace()
@@ -204,8 +204,8 @@ pub(crate) fn fallback_collect(
         } else {
           match word {
             b"Tf" => {
-              // コンテンツ配列の分割で "/F1" が前のストリームに
-              // ある場合、名前が無い Tf は現在のフォントを保つ
+              // If "/F1" was in the previous stream because the content array was
+              // split, a Tf without a name keeps the current font
               let named = stack.iter().rev().find_map(|t| match t {
                 Tok::Name(n) => Some(n.clone()),
                 _ => None,

@@ -7,21 +7,21 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
     .filter(|f| has(f))
     .count();
   if colors > 1 {
-    return Err("--gray / --rgb / --cmyk / --mono は1つだけ指定する".into());
+    return Err(crate::msg!("cli.colors_one"));
   }
   if has("mono-threshold") {
     if o.color != Some(ColorTarget::Mono) {
-      return Err("--mono-threshold は --mono と併用する".into());
+      return Err(crate::msg!("cli.mono_threshold_requires_mono"));
     }
     if !o.mono_threshold.is_finite() || !(0.0..=1.0).contains(&o.mono_threshold) {
-      return Err("--mono-threshold は 0.0〜1.0 の数値".into());
+      return Err(crate::msg!("cli.mono_threshold_invalid"));
     }
   }
   if has("password") && has("password-env") {
-    return Err("--password と --password-env は同時指定できない".into());
+    return Err(crate::msg!("cli.password_conflict"));
   }
   if has("mono-dither") && o.color != Some(ColorTarget::Mono) {
-    return Err("--mono-dither は --mono と併用する".into());
+    return Err(crate::msg!("cli.mono_dither_requires_mono"));
   }
   for (a, b) in [
     ("strip-structure", "keep-structure"),
@@ -31,7 +31,7 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
     ("inline-forms", "no-inline-forms"),
   ] {
     if has(a) && has(b) {
-      return Err(format!("--{a} と --{b} は同時指定できない"));
+      return Err(crate::msg!("cli.mutually_exclusive", a, b));
     }
   }
   if o.gs_path.is_some() && !o.best && o.chain.is_none() && !o.analyze {
@@ -40,11 +40,11 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
   if o.analyze {
     if o.best || o.chain.is_some() || has("via-gs") || o.gs_path.is_some() {
       return Err(
-        "--analyze は圧縮しないため --best / --chain / --via-gs / --gs-path と併用できない".into(),
+        crate::msg!("cli.analyze_conflict_trials"),
       );
     }
     if o.output.is_some() {
-      return Err("--analyze はファイルを出力しないため -o と併用できない".into());
+      return Err(crate::msg!("cli.analyze_output_conflict"));
     }
   }
   if let Some(chain) = &o.chain {
@@ -55,61 +55,61 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
         .any(|s| !matches!(*s, "standard" | "strong" | "redistill" | "gs"))
     {
       return Err(
-        "--chain は gs,strong のように段を2〜4個、standard|strong|redistill|gs で指定する".into(),
+        crate::msg!("cli.chain_invalid"),
       );
     }
     if o.best || has("via-gs") {
-      return Err("--chain は --best / --via-gs と併用できない".into());
+      return Err(crate::msg!("cli.chain_conflict"));
     }
     if o.color == Some(ColorTarget::Mono) && stages.contains(&"gs") {
       return Err(
-        "--mono は Ghostscript の色変換へ翻訳できないため gs を含む --chain と併用できない".into(),
+        crate::msg!("cli.mono_chain_gs_conflict"),
       );
     }
   }
   if o.best && has("via-gs") {
-    return Err("--best は内部で gs も試行するため --via-gs と併用できない".into());
+    return Err(crate::msg!("cli.best_via_gs_conflict"));
   }
   if o.best || o.chain.is_some() {
     if has("preset") || has("quality") || has("dpi") {
-      return Err("--best / --chain は --preset / --quality / --dpi と併用できない".into());
+      return Err(crate::msg!("cli.best_chain_preset_conflict"));
     }
     if o.strict {
       return Err(
-        "--best / --chain は構造ツリー等を落とす候補を含むため --strict と併用できない".into(),
+        crate::msg!("cli.best_chain_strict_conflict"),
       );
     }
     if o.pdfa || o.subset.is_some() || o.brotli {
-      return Err("--best / --chain は --pdfa / --subset / --brotli と併用できない".into());
+      return Err(crate::msg!("cli.best_chain_subset_conflict"));
     }
   }
   if o.via_gs && !has("pdfa") && o.subset.is_none() {
     o.pdfa = false;
   }
   if o.via_gs && (o.pdfa || o.subset.is_some()) {
-    return Err("--via-gs と --pdfa / --subset は併用できない".into());
+    return Err(crate::msg!("cli.via_gs_subset_conflict"));
   }
   if o.via_gs && o.color == Some(ColorTarget::Mono) {
-    return Err("--mono は Ghostscript の色変換へ翻訳できないため --via-gs と併用できない".into());
+    return Err(crate::msg!("cli.mono_via_gs_conflict"));
   }
   if o.via_gs && (o.flatten || o.strip_annotations || o.strip_javascript || o.strip_attachments) {
-    return Err("--via-gs では注釈やJavaScriptの扱いを指定できない (gsの再蒸留に任せる)".into());
+    return Err(crate::msg!("cli.via_gs_annotation_conflict"));
   }
   if o.aggressive && !o.inline_forms {
-    return Err("--aggressive は Form 展開の指定のため --no-inline-forms とは併用できない".into());
+    return Err(crate::msg!("cli.aggressive_inline_conflict"));
   }
   if o.flatten && o.strip_annotations {
-    return Err("--flatten と --strip-annotations は同時指定できない (焼き込むか落とすか)".into());
+    return Err(crate::msg!("cli.flatten_strip_conflict"));
   }
   if !o.dpi.is_finite() || o.dpi < 0.0 {
-    return Err("--dpi は0以上の数値".into());
+    return Err(crate::msg!("cli.dpi_nonnegative"));
   }
   match o.subset {
     Some(Subset::PdfA2b) => {
       o.pdfa = true;
       o.keep_metadata = true;
       if matches!(o.compat.as_deref(), Some(v) if v != "1.7") {
-        return Err("pdfa-2b は PDF 1.7 が土台のため --compat は 1.7 か未指定にする".into());
+        return Err(crate::msg!("cli.pdfa2b_compat"));
       }
     }
     Some(Subset::PdfX4) => {
@@ -117,63 +117,63 @@ pub(crate) fn validate(o: &mut Opts, seen: &[&str]) -> Result<(), String> {
         o.color,
         Some(ColorTarget::Gray | ColorTarget::Rgb | ColorTarget::Mono)
       ) {
-        return Err("pdfx-4 は CMYK が前提のため --gray / --rgb / --mono とは併用できない".into());
+        return Err(crate::msg!("cli.pdfx4_color_conflict"));
       }
       o.color = Some(ColorTarget::Cmyk);
       o.keep_metadata = true;
       if matches!(o.compat.as_deref(), Some(v) if v != "1.6") {
-        return Err("pdfx-4 は PDF 1.6 が土台のため --compat は 1.6 か未指定にする".into());
+        return Err(crate::msg!("cli.pdfx4_compat"));
       }
     }
     Some(Subset::PdfUa1) => {
       if o.strip_structure {
         return Err(
-          "pdfua-1 は構造ツリーが必須のため --strip-structure / strong とは併用できない".into(),
+          crate::msg!("cli.pdfua1_structure_conflict"),
         );
       }
       o.keep_metadata = true;
       if matches!(o.compat.as_deref(), Some(v) if v != "1.7") {
-        return Err("pdfua-1 は PDF 1.7 が土台のため --compat は 1.7 か未指定にする".into());
+        return Err(crate::msg!("cli.pdfua1_compat"));
       }
     }
     None => {}
   }
   if o.pdfa && o.brotli {
     return Err(
-      "--pdfa / pdfa-2b と --brotli は併用できない (BrotliDecodeはPDF/Aで認められない)".into(),
+      crate::msg!("cli.pdfa_brotli_conflict"),
     );
   }
   if o.subset.is_some() && o.brotli {
-    return Err("--subset と --brotli は併用できない (サブセット規格にBrotliDecodeはない)".into());
+    return Err(crate::msg!("cli.subset_brotli_conflict"));
   }
   if o.brotli {
     if matches!(o.compat.as_deref(), Some(v) if v != "2.0") {
-      return Err("--brotli は PDF 2.0 拡張のため --compat は 2.0 か未指定にする".into());
+      return Err(crate::msg!("cli.brotli_compat"));
     }
     match o.target {
       Target::Acrobat => {
         return Err(
-          "--target acrobat は BrotliDecode を読めないため --brotli と併用できない".into(),
+          crate::msg!("cli.brotli_target_acrobat"),
         );
       }
       Target::PdfJs => {
         return Err(
-          "--target pdfjs は BrotliDecode をまだ読めないため --brotli と併用できない".into(),
+          crate::msg!("cli.brotli_target_pdfjs"),
         );
       }
       Target::Pdfium => {
         return Err(
-          "--target pdfium は BrotliDecode が既定で無効のため --brotli と併用できない".into(),
+          crate::msg!("cli.brotli_target_pdfium"),
         );
       }
       Target::Any | Target::Sumatra => {}
     }
   }
   if o.json && !o.analyze {
-    return Err("--json は --analyze と併用する".into());
+    return Err(crate::msg!("cli.json_requires_analyze"));
   }
   if o.subset_form_fonts && !o.fonts {
-    return Err("--subset-form-fonts と --no-fonts は同時指定できない".into());
+    return Err(crate::msg!("cli.subset_form_fonts_conflict"));
   }
   Ok(())
 }

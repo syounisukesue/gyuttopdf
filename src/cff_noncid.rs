@@ -2,9 +2,9 @@ use crate::cffbuild::{Call, encode_t2_int, scan_charstring, subroutine_bias};
 use crate::cffread::*;
 use crate::*;
 
-// 非 CID の CFF (FontFile3 /Subtype /Type1C) のサブセット化。
-// 単純フォント (/Subtype /Type1) が参照する Type1C から、
-// 描画で使われたコードに対応するグリフと到達可能サブルーチンだけを残す。
+// Subsetting of non-CID CFF (FontFile3 /Subtype /Type1C).
+// From the Type1C referenced by a simple font (/Subtype /Type1), keep
+// only the glyphs for codes used in drawing and the reachable subroutines.
 
 struct NonCidCff {
   header: Vec<u8>,
@@ -22,29 +22,38 @@ struct NonCidCff {
 fn parse_encoding(data: &[u8], offset: usize, glyphs: usize) -> Res<HashMap<u8, usize>> {
   let mut map = HashMap::new();
   if offset < 2 {
-    return Err("定義済みEncodingの非CID CFFは安全側に見送る".into());
+    return Err(crate::msg!("cff_noncid.predefined_encoding_skipped"));
   }
-  let fmt = *data.get(offset).ok_or("Encodingが範囲外")? & 0x7f;
+  let fmt = *data
+    .get(offset)
+    .ok_or(crate::msg!("cff_noncid.encoding_out_of_range"))?
+    & 0x7f;
   match fmt {
     0 => {
-      let n = *data.get(offset + 1).ok_or("Encodingが途中で終わる")? as usize;
+      let n = *data
+        .get(offset + 1)
+        .ok_or(crate::msg!("cff_noncid.encoding_truncated"))? as usize;
       for k in 0..n {
-        let code = *data.get(offset + 2 + k).ok_or("Encodingが途中で終わる")?;
+        let code = *data
+          .get(offset + 2 + k)
+          .ok_or(crate::msg!("cff_noncid.encoding_truncated"))?;
         if k + 1 < glyphs {
           map.insert(code, k + 1);
         }
       }
     }
     1 => {
-      let ranges = *data.get(offset + 1).ok_or("Encodingが途中で終わる")? as usize;
+      let ranges = *data
+        .get(offset + 1)
+        .ok_or(crate::msg!("cff_noncid.encoding_truncated"))? as usize;
       let mut gid = 1usize;
       for k in 0..ranges {
         let first = *data
           .get(offset + 2 + k * 2)
-          .ok_or("Encodingが途中で終わる")?;
+          .ok_or(crate::msg!("cff_noncid.encoding_truncated"))?;
         let n_left = *data
           .get(offset + 3 + k * 2)
-          .ok_or("Encodingが途中で終わる")?;
+          .ok_or(crate::msg!("cff_noncid.encoding_truncated"))?;
         for d in 0..=n_left {
           if gid < glyphs {
             map.insert(first.wrapping_add(d), gid);
@@ -53,48 +62,50 @@ fn parse_encoding(data: &[u8], offset: usize, glyphs: usize) -> Res<HashMap<u8, 
         }
       }
     }
-    _ => return Err("未知のCFF Encoding形式".into()),
+    _ => return Err(crate::msg!("cff_noncid.unknown_encoding_format")),
   }
   Ok(map)
 }
 
 fn parse_noncid_cff(data: &[u8]) -> Res<NonCidCff> {
   if data.len() < 4 || data[0] != 1 {
-    return Err("CFFヘッダが不正".into());
+    return Err(crate::msg!("cff_noncid.bad_header"));
   }
   let hsz = data[2] as usize;
   let (names, p1) = parse_index(data, hsz)?;
   if names.len() != 1 {
-    return Err("複数フォントCFFは対象外".into());
+    return Err(crate::msg!("cff_noncid.multiple_fonts"));
   }
   let (tops, p2) = parse_index(data, p1)?;
   if tops.len() != 1 {
-    return Err("Top DICTが1つでない".into());
+    return Err(crate::msg!("cff_noncid.top_dict_not_one"));
   }
   let top = parse_dict(&tops[0])?;
   if entry(&top, &[12, 30]).is_some() {
-    return Err("CID-keyed CFFは別経路".into());
+    return Err(crate::msg!("cff_noncid.cid_keyed_other_path"));
   }
   let (_, p3) = parse_index(data, p2)?;
   let (global_subrs, _) = parse_index(data, p3)?;
-  let cs_off = entry_int(&top, &[17]).ok_or("CharStringsなし")? as usize;
+  let cs_off = entry_int(&top, &[17]).ok_or(crate::msg!("cff_noncid.no_charstrings"))? as usize;
   let (charstrings, _) = parse_index(data, cs_off)?;
   let glyphs = charstrings.len();
   let charset_off = entry_int(&top, &[15]).unwrap_or(0) as usize;
   let sids = parse_charset(data, charset_off, glyphs)?;
   let enc_off = entry_int(&top, &[16]).unwrap_or(0) as usize;
   let encoding_codes = parse_encoding(data, enc_off, glyphs)?;
-  let priv_entry = entry(&top, &[18]).ok_or("Privateなし")?;
+  let priv_entry = entry(&top, &[18]).ok_or(crate::msg!("cff_noncid.no_private"))?;
   let (psize, poff) = match priv_entry.operands.as_slice() {
     [s, o] => (
-      s.value().ok_or("Private長不正")?,
-      o.value().ok_or("Private位置不正")?,
+      s.value()
+        .ok_or(crate::msg!("cff_noncid.bad_private_length"))?,
+      o.value()
+        .ok_or(crate::msg!("cff_noncid.bad_private_offset"))?,
     ),
-    _ => return Err("Private形式不正".into()),
+    _ => return Err(crate::msg!("cff_noncid.bad_private_form")),
   };
   let pbytes = data
     .get(poff as usize..(poff + psize) as usize)
-    .ok_or("Private範囲外")?;
+    .ok_or(crate::msg!("cff_noncid.private_out_of_range"))?;
   let private_dict = parse_dict(pbytes)?;
   let local_subrs = match entry_int(&private_dict, &[19]) {
     Some(rel) => parse_index(data, (poff + rel) as usize)?.0,
@@ -121,12 +132,12 @@ fn subset_noncid_cff(font: &NonCidCff, used_codes: &BTreeSet<u8>) -> Res<Vec<u8>
     let &gid = font
       .encoding_codes
       .get(&c)
-      .ok_or("使用コードがCFF内蔵Encodingにない")?;
+      .ok_or(crate::msg!("cff_noncid.code_not_in_encoding"))?;
     kept.insert(gid);
     code_map.push((c, gid));
   }
   if kept.len() >= font.charstrings.len() {
-    return Err("削減できるグリフがない".into());
+    return Err(crate::msg!("cff_noncid.no_glyphs_to_remove"));
   }
   let (mut kept_local, mut kept_global) = (BTreeSet::new(), BTreeSet::new());
   let mut queue: Vec<(bool, usize)> = Vec::new();
@@ -140,7 +151,7 @@ fn subset_noncid_cff(font: &NonCidCff, used_codes: &BTreeSet<u8>) -> Res<Vec<u8>
       match c {
         Call::Local(idx, _) => {
           if !is_local_ctx {
-            return Err("グローバルからローカル呼び出し".into());
+            return Err(crate::msg!("cff_noncid.global_calls_local"));
           }
           if kept_local.insert(idx) {
             queue.push((true, idx));

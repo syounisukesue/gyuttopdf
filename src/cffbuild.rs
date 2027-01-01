@@ -1,7 +1,7 @@
 use crate::cffread::*;
 use crate::*;
 
-// ---------- Type2 CharString の走査 ----------
+// ---------- Type2 CharString scanning ----------
 
 pub(crate) fn subroutine_bias(count: usize) -> i32 {
   if count < 1240 {
@@ -18,8 +18,8 @@ pub(crate) enum Call {
   Global(usize, std::ops::Range<usize>),
 }
 
-/// CharString を走査し、サブルーチン呼び出し (旧番号と数値トークンの位置) を返す。
-/// hintmask / cntrmask のマスクバイトはステム数から長さを求めて読み飛ばす。
+/// Scan a CharString and return the subroutine calls (old number and numeric token position).
+/// hintmask / cntrmask mask bytes are skipped using a length derived from the stem count.
 pub(crate) fn scan_charstring(
   data: &[u8],
   local_count: usize,
@@ -28,16 +28,18 @@ pub(crate) fn scan_charstring(
   let mut calls = Vec::new();
   let mut operands: Vec<(Option<i32>, std::ops::Range<usize>)> = Vec::new();
   let mut stems = 0usize;
-  // 直前の演算子の後で積まれた引数の数。hintmask の暗黙の vstem は、
-  // スタックが空の状態から積まれた引数だけを指す。サブルーチン呼び出しの
-  // 残り引数を vstem と誤認するとマスク長がずれる
+  // Number of operands pushed after the previous operator. The implicit
+  // vstem of a hintmask refers only to operands pushed from an empty stack.
+  // Mistaking operands left over from a subroutine call for vstem would shift the mask length
   let mut since_op = 0usize;
   let mut i = 0;
   while i < data.len() {
     let b = data[i];
     match b {
       28 => {
-        let v = data.get(i + 1..i + 3).ok_or("CharStringが途中で終わる")?;
+        let v = data
+          .get(i + 1..i + 3)
+          .ok_or(crate::msg!("cffbuild.charstring_truncated"))?;
         operands.push((Some(i16::from_be_bytes([v[0], v[1]]) as i32), i..i + 3));
         since_op += 1;
         i += 3;
@@ -48,20 +50,24 @@ pub(crate) fn scan_charstring(
         i += 1;
       }
       247..=250 => {
-        let n = *data.get(i + 1).ok_or("CharStringが途中で終わる")? as i32;
+        let n = *data
+          .get(i + 1)
+          .ok_or(crate::msg!("cffbuild.charstring_truncated"))? as i32;
         operands.push((Some((b as i32 - 247) * 256 + n + 108), i..i + 2));
         since_op += 1;
         i += 2;
       }
       251..=254 => {
-        let n = *data.get(i + 1).ok_or("CharStringが途中で終わる")? as i32;
+        let n = *data
+          .get(i + 1)
+          .ok_or(crate::msg!("cffbuild.charstring_truncated"))? as i32;
         operands.push((Some(-(b as i32 - 251) * 256 - n - 108), i..i + 2));
         since_op += 1;
         i += 2;
       }
       255 => {
         if data.get(i..i + 5).is_none() {
-          return Err("CharStringが途中で終わる".into());
+          return Err(crate::msg!("cffbuild.charstring_truncated"));
         }
         operands.push((None, i..i + 5));
         since_op += 1;
@@ -69,46 +75,48 @@ pub(crate) fn scan_charstring(
       }
       12 => {
         if data.get(i + 1).is_none() {
-          return Err("CharStringが途中で終わる".into());
+          return Err(crate::msg!("cffbuild.charstring_truncated"));
         }
         operands.clear();
         since_op = 0;
         i += 2;
       }
       1 | 3 | 18 | 23 => {
-        // ステム宣言。奇数個なら先頭が幅
+        // Stem declaration. With an odd count, the first is the width
         stems += operands.len() / 2;
         operands.clear();
         since_op = 0;
         i += 1;
       }
       19 | 20 => {
-        // hintmask / cntrmask。直前のステム宣言が省略された形では
-        // 演算子の前に vstem の引数が残っている
+        // hintmask / cntrmask. In the form where the preceding stem declaration
+        // is omitted, vstem operands remain before the operator
         if since_op == operands.len() && since_op > 0 {
           stems += operands.len() / 2;
         }
         let mask = stems.div_ceil(8);
         if data.get(i + 1..i + 1 + mask).is_none() {
-          return Err("CharStringのマスクが途中で終わる".into());
+          return Err(crate::msg!("cffbuild.mask_truncated"));
         }
         operands.clear();
         since_op = 0;
         i += 1 + mask;
       }
       10 | 29 => {
-        let (value, range) = operands.pop().ok_or("サブルーチン番号がない")?;
-        let value = value.ok_or("サブルーチン番号が整数でない")?;
+        let (value, range) = operands
+          .pop()
+          .ok_or(crate::msg!("cffbuild.no_subroutine_number"))?;
+        let value = value.ok_or(crate::msg!("cffbuild.subroutine_number_not_integer"))?;
         if b == 10 {
           let index = value + subroutine_bias(local_count);
           if index < 0 || index as usize >= local_count {
-            return Err("ローカルサブルーチン番号が範囲外".into());
+            return Err(crate::msg!("cffbuild.local_subroutine_out_of_range"));
           }
           calls.push(Call::Local(index as usize, range));
         } else {
           let index = value + subroutine_bias(global_count);
           if index < 0 || index as usize >= global_count {
-            return Err("グローバルサブルーチン番号が範囲外".into());
+            return Err(crate::msg!("cffbuild.global_subroutine_out_of_range"));
           }
           calls.push(Call::Global(index as usize, range));
         }
@@ -116,10 +124,10 @@ pub(crate) fn scan_charstring(
         i += 1;
       }
       14 => {
-        // endchar。seac形式 (引数4個) はCID-keyedフォントでは
-        // 使われないため、ここでは区別しない。サブルーチン側の
-        // endchar は呼び出し側の残り引数を受けることがあり、
-        // 単体では判定できない
+        // endchar. The seac form (4 operands) is not used in CID-keyed fonts,
+        // so it is not distinguished here. An endchar on the subroutine side
+        // may receive operands left over from the caller, so it cannot be
+        // judged on its own
         operands.clear();
         since_op = 0;
         i += 1;
@@ -154,7 +162,7 @@ pub(crate) fn encode_t2_int(out: &mut Vec<u8>, v: i32) {
   }
 }
 
-/// 使用CIDだけを残した CFF を組み立てる。
+/// Build a CFF keeping only the used CIDs.
 pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u8>> {
   let cid_to_gid: HashMap<u16, usize> = font
     .cids
@@ -169,11 +177,11 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     }
   }
 
-  // 到達可能なサブルーチンを集める
+  // Collect reachable subroutines
   let fd_count = font.fd_dicts.len();
   let mut kept_local: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); fd_count];
   let mut kept_global: BTreeSet<usize> = BTreeSet::new();
-  // (FD, ローカル番号) と グローバル番号の作業列。FD が None ならグローバル
+  // Work list of (FD, local number) and global numbers. FD None means global
   let mut queue: Vec<(Option<usize>, usize)> = Vec::new();
   let enqueue = |calls: Vec<Call>,
                  fd: Option<usize>,
@@ -184,7 +192,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     for call in calls {
       match call {
         Call::Local(index, _) => {
-          let fd = fd.ok_or("グローバルサブルーチンがローカルを呼ぶ")?;
+          let fd = fd.ok_or(crate::msg!("cffbuild.global_calls_local"))?;
           if kept_local[fd].insert(index) {
             queue.push((Some(fd), index));
           }
@@ -222,7 +230,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     enqueue(calls, fd, &mut kept_local, &mut kept_global, &mut queue)?;
   }
 
-  // 旧番号 → 新番号
+  // Old number -> new number
   let local_map: Vec<HashMap<usize, usize>> = kept_local
     .iter()
     .map(|set| set.iter().enumerate().map(|(n, o)| (*o, n)).collect())
@@ -261,16 +269,16 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
   let new_global: Vec<Vec<u8>> = kept_global
     .iter()
     .map(|&old| {
-      // グローバル内からローカルは呼ばないことを走査で確認済み。
-      // FD は使われないため 0 を渡すが、ローカル数が 0 の FD では
-      // callsubr が範囲外になるので、ここでは直接書き換える
+      // Scanning has confirmed that globals do not call locals.
+      // FD is unused so 0 is passed, but in an FD with 0 locals a callsubr
+      // would be out of range, so rewrite directly here
       let body = &font.global_subrs[old];
       let calls = scan_charstring(body, 0, font.global_subrs.len())?;
       let mut out = Vec::with_capacity(body.len());
       let mut pos = 0;
       for call in calls {
         let Call::Global(old_g, range) = call else {
-          return Err("グローバルサブルーチンがローカルを呼ぶ".into());
+          return Err(crate::msg!("cffbuild.global_calls_local"));
         };
         out.extend_from_slice(&body[pos..range.start]);
         encode_t2_int(
@@ -296,7 +304,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     .map(|&gid| rewrite(&font.charstrings[gid], font.fd_select[gid] as usize))
     .collect::<Res<Vec<_>>>()?;
 
-  // charset (形式0) と FDSelect (形式0)
+  // charset (format 0) and FDSelect (format 0)
   let mut charset = vec![0u8];
   for &gid in kept_glyphs.iter().skip(1) {
     charset.extend_from_slice(&font.cids[gid].to_be_bytes());
@@ -306,7 +314,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     fdselect.push(font.fd_select[gid]);
   }
 
-  // Private DICT と Font DICT の雛形 (オフセットは後で入れる)
+  // Private DICT and Font DICT templates (offsets are filled in later)
   let private_templates: Vec<Vec<DictEntry>> = font
     .private_dicts
     .iter()
@@ -327,7 +335,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     .map(|d| encode_dict(d).len())
     .collect();
 
-  // 配置を決める。オフセット演算子は5バイト固定なので辞書の長さは変わらない
+  // Decide the layout. Offset operators are fixed at 5 bytes, so dictionary lengths do not change
   let global_index = encode_index(&new_global);
   let charstrings_index = encode_index(&new_charstrings);
   let local_indexes: Vec<Vec<u8>> = new_local.iter().map(|s| encode_index(s)).collect();
@@ -434,7 +442,7 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     let mut entries = private_templates[fd].clone();
     for e in &mut entries {
       if e.op == [19] {
-        // Subrs の位置は Private DICT の先頭からの相対
+        // The Subrs position is relative to the start of the Private DICT
         e.operands = vec![Operand::Int(private_sizes[fd] as i32)];
       }
     }
@@ -444,9 +452,9 @@ pub(crate) fn subset_cff(font: &CffFont, used_cids: &BTreeSet<u16>) -> Res<Vec<u
     }
   }
   debug_assert_eq!(out.len(), pos);
-  // 組み立てた CFF を読み戻し、全 CharString の呼び出し先が
-  // 範囲内にあることを確認する。マスク長の誤認などでずれた場合は
-  // ここで弾いて元のフォントを残す
+  // Read the assembled CFF back and check that every CharString call
+  // target is in range. If a misread mask length or the like shifted
+  // things, reject it here and keep the original font
   let check = parse_cff(&out)?;
   for (gid, body) in check.charstrings.iter().enumerate() {
     let fd = check.fd_select[gid] as usize;
@@ -479,7 +487,7 @@ mod tests {
 
   #[test]
   fn scan_skips_hintmask() {
-    // 幅 + hstem (2ステム) + hintmask(1バイト) + callsubr 0 + endchar
+    // width + hstem (2 stems) + hintmask (1 byte) + callsubr 0 + endchar
     let body = [
       139 + 10,
       139,
@@ -500,7 +508,7 @@ mod tests {
         assert_eq!(*index, 0);
         assert_eq!(*range, 8..9);
       }
-      _ => panic!("ローカル呼び出しのはず"),
+      _ => panic!("expected a local call"),
     }
   }
 }

@@ -1,8 +1,9 @@
 use crate::*;
 
-// 注釈・JavaScript・添付ファイルの除去と、フォームのフラット化。
-// 表示内容を変えうる、または文書の機能を落とす処理なので、
-// 明示指定の場合だけ呼ぶ想定。失敗した要素は注記して残し、処理は続ける。
+// Removal of annotations, JavaScript, and attachments, and form
+// flattening. These can change what is displayed or drop document
+// features, so they run only when explicitly requested. Elements that fail
+// are noted and left in place, and processing continues.
 pub(crate) fn catalog_remove(doc: &mut Document, key: &[u8]) -> bool {
   doc
     .catalog_mut()
@@ -58,7 +59,7 @@ pub(crate) fn strip_annotations(doc: &mut Document, stats: &mut Stats) -> usize 
   if catalog_remove(doc, b"AcroForm") {
     stats
       .notes
-      .push("注釈除去に伴い AcroForm も落とした".into());
+      .push(crate::msg!("strip.acroform_dropped_with_annotations"));
   }
   removed
 }
@@ -83,8 +84,9 @@ fn is_direct_bad(obj: &Object, bad_ids: &HashSet<ObjectId>) -> bool {
   }
 }
 
-/// 辞書・インライン副辞書・配列を再帰的に辿り、無害な GoTo 等は保ったまま
-/// 危険なアクション (JavaScript / Launch) と AA を除去する。
+/// Walk dictionaries, inline sub-dictionaries, and arrays recursively,
+/// removing dangerous actions (JavaScript / Launch) and AA while keeping
+/// harmless ones such as GoTo.
 fn clean_obj_actions(obj: &mut Object, bad_ids: &HashSet<ObjectId>, depth: usize) -> usize {
   if depth > 24 {
     return 0;
@@ -241,7 +243,7 @@ mod tests {
     doc.trailer.set("Root", Object::Reference(catalog_id));
 
     let mut stats = Stats::default();
-    // OpenAction (1) + AA (1) + Next配列内インラインJS (1) + URI配下Nextの間接JS (1) = 4
+    // OpenAction (1) + AA (1) + inline JS in the Next array (1) + indirect JS under the URI Next (1) = 4
     assert_eq!(strip_javascript(&mut doc, &mut stats), 4);
     let link = doc.objects.get(&link_id).and_then(dict_of).unwrap();
     assert!(link.get(b"AA").is_err());

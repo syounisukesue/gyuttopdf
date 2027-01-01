@@ -1,10 +1,12 @@
 use crate::*;
 
-// 色変換 (--gray / --rgb / --cmyk)。Ghostscript の
-// ColorConversionStrategy 相当。画像は images.rs 側で変換し、ここでは
-// 描画コマンドの色指定と注釈の色を対象の色空間へ寄せる。
-// 変換式は ICC を使わない単純なもので、色の正確さは保証しない。
-// シェーディングとパターン (タイリング内容流・下地色・シェーディングパターン) も変換する。
+// Color conversion (--gray / --rgb / --cmyk), equivalent to Ghostscript's
+// ColorConversionStrategy. Images are converted in images.rs; here,
+// color specifications in drawing commands and annotation colors are moved to
+// the target color space.
+// The conversion formulas are simple and use no ICC; color accuracy is not guaranteed.
+// Shadings and patterns (tiling content streams, underlying colors, shading
+// patterns) are converted too.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ColorTarget {
@@ -14,8 +16,8 @@ pub(crate) enum ColorTarget {
   Mono,
 }
 
-/// 元の色空間の種類。Keep は変換しないもの
-/// (Indexed / Separation / Pattern / DeviceN / 不明)。
+/// Kind of the source color space. Keep means no conversion
+/// (Indexed / Separation / Pattern / DeviceN / unknown).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SrcKind {
   Gray,
@@ -50,7 +52,7 @@ fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> [f64; 4] {
   ]
 }
 
-/// 色値を対象へ変換する。変換不要なら None。
+/// Convert color values to the target. None when no conversion is needed.
 fn convert_values(
   v: &[f64],
   src: SrcKind,
@@ -90,7 +92,7 @@ fn convert_values(
     (SrcKind::Gray, ColorTarget::Cmyk) if v.len() == 1 => {
       Some(vec![0.0, 0.0, 0.0, clamp(1.0 - v[0])])
     }
-    // Gray→Rgb は DeviceGray のまま残す。その他は変換不要か対象外
+    // Gray to Rgb stays DeviceGray. Everything else needs no conversion or is out of scope
     _ => None,
   }
 }
@@ -128,7 +130,7 @@ fn color_op(name: &str, values: &[f64]) -> Operation {
   )
 }
 
-/// 色空間名から成分数と種類を推定する。分からないものは None。
+/// Estimate the component count and kind from a color space name. None when unknown.
 fn classify(
   doc: &Document,
   resources: Option<&Dictionary>,
@@ -138,7 +140,7 @@ fn classify(
     b"DeviceGray" | b"CalGray" => Some((1, SrcKind::Gray)),
     b"DeviceRGB" | b"CalRGB" => Some((3, SrcKind::Rgb)),
     b"DeviceCMYK" => Some((4, SrcKind::Cmyk)),
-    // Lab は成分の意味が違うので触らない
+    // Lab components mean something different, so leave them alone
     b"Lab" => Some((3, SrcKind::Keep)),
     b"Pattern" => None,
     _ => {
@@ -150,7 +152,7 @@ fn classify(
       if let Ok(arr) = resolved.as_array() {
         let head = arr.first()?.as_name().ok()?;
         return match head {
-          // ICCBased は成分数だけで種類を近似する
+          // Approximate the kind of ICCBased by component count alone
           b"ICCBased" => {
             let (_, profile) = deref(doc, arr.get(1)?)?;
             let n = get_i64(doc, dict_of(profile)?, b"N")? as usize;
@@ -182,7 +184,7 @@ fn classify(
   }
 }
 
-/// 塗り / 線の状態: 元の色空間の成分数と種類、変換対象かどうか。
+/// Fill / stroke state: source color space component count and kind, and whether to convert.
 #[derive(Clone, Copy)]
 struct Side {
   comps: usize,
@@ -191,8 +193,8 @@ struct Side {
   pattern: bool,
 }
 
-/// パターン色空間なら下地色空間の成分数と種類を返す。
-/// 下地色が無い /Pattern は (0, Keep)。
+/// For a pattern color space, return the underlying color space's component count and kind.
+/// A /Pattern with no underlying color is (0, Keep).
 fn classify_pattern(
   doc: &Document,
   resources: Option<&Dictionary>,
@@ -213,7 +215,7 @@ fn classify_pattern(
   match arr.get(1) {
     None => Some((0, SrcKind::Keep)),
     Some(under) => {
-      // 下地色空間が間接参照でも名前として解決する
+      // Resolve the underlying color space as a name even when it is an indirect reference
       let (_, resolved) = deref(doc, under)?;
       let uname = resolved.as_name().ok()?;
       classify(doc, resources, uname)
@@ -221,7 +223,7 @@ fn classify_pattern(
   }
 }
 
-/// 資源中の [/Pattern 下地色空間] の下地色空間を対象へ書き換える。
+/// Rewrite the underlying color space of [/Pattern underlying] in resources to the target.
 fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_threshold: f64) {
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
   for id in ids {
@@ -234,7 +236,7 @@ fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_thr
     let mut new_cs = cs.clone();
     let mut changed = false;
     for (name, value) in cs.iter() {
-      // 間接参照の [/Pattern 下地色空間] も対象にする
+      // Also cover indirect [/Pattern underlying] references
       let Some((_, resolved)) = deref(doc, value) else { continue };
       let Ok(arr) = resolved.as_array() else { continue };
       if arr.first().and_then(|o| o.as_name().ok()) != Some(b"Pattern".as_slice()) {
@@ -266,7 +268,7 @@ fn rewrite_pattern_colorspaces(doc: &mut Document, target: ColorTarget, mono_thr
   }
 }
 
-/// 演算子列の色指定を対象の色空間へ変換する。
+/// Convert color specifications in an operator sequence to the target color space.
 fn convert_operations(
   doc: &Document,
   ops: &[Operation],
@@ -291,7 +293,7 @@ fn convert_operations(
         }
         out.push(op.clone());
       }
-      // 直接の色指定演算子
+      // Direct color specification operators
       "g" | "G" | "rg" | "RG" | "k" | "K" => {
         let is_stroke = op.operator.chars().next().is_some_and(|c| c.is_uppercase());
         let (comps, kind) = match op.operator.to_lowercase().as_str() {
@@ -310,7 +312,7 @@ fn convert_operations(
           Some(values) => out.push(color_op(target_op(target, is_stroke), &values)),
           None => out.push(op.clone()),
         }
-        // 後続の sc/SC はこの演算子が決めた色空間の成分で来る
+        // Later sc/SC operands come in the components of the color space this operator set
         let side = Side {
           comps,
           kind,
@@ -328,7 +330,7 @@ fn convert_operations(
         let name = op.operands.first().and_then(|o| o.as_name().ok());
         let pattern_cs = name.and_then(|n| classify_pattern(doc, resources, n));
         let classified = pattern_cs.or_else(|| name.and_then(|n| classify(doc, resources, n)));
-        // 変換が要る色空間かどうかは、代表値で判定する
+        // Decide whether the color space needs conversion using a representative value
         let convert = classified.is_some_and(|(comps, kind)| {
           convert_values(&vec![0.5; comps], kind, target, mono_threshold).is_some()
         });
@@ -365,7 +367,7 @@ fn convert_operations(
         };
         match (converted, pattern_name) {
           (Some(values), Some(pname)) => {
-            // パターン色空間では下地色だけを変換し、パターン名は残す
+            // In a pattern color space, convert only the underlying color and keep the pattern name
             let mut operands: Vec<Object> =
               values.iter().map(|&x| number(x.clamp(0.0, 1.0))).collect();
             operands.push(Object::Name(pname.to_vec()));
@@ -381,7 +383,7 @@ fn convert_operations(
   out
 }
 
-/// 全コンテンツストリームと注釈の色を対象の色空間へ変換する。
+/// Convert colors in all content streams and annotations to the target color space.
 pub(crate) fn convert_colors(
   doc: &mut Document,
   contexts: &[Context],
@@ -418,11 +420,12 @@ pub(crate) fn convert_colors(
     }
   }
   if skipped > 0 {
-    stats.warnings.push(format!(
-      "色変換できないコンテンツストリームが{skipped}件ある (元の色が残る場合がある)"
-    ));
+    stats
+      .warnings
+      .push(crate::msg!("gray.unconvertible_streams", skipped));
   }
-  // 注釈の /C (枠色) と /IC (内部色)。成分数で色空間が決まる
+  // Annotation /C (border color) and /IC (interior color). The component count
+  // determines the color space
   for obj in doc.objects.values_mut() {
     if let Some(d) = dict_of_mut(obj) {
       for key in [b"C".as_slice(), b"IC"] {
@@ -483,7 +486,7 @@ mod tests {
     assert_eq!(names(&out), ["k", "k"]);
     assert_eq!(nums(&out[0]), [0.0, 1.0, 1.0, 0.0]);
     assert_eq!(nums(&out[1]), [0.0, 0.0, 0.0, 0.75]);
-    // RGB対象では灰色はそのまま
+    // Gray stays as-is for an RGB target
     let out = convert_operations(&doc, &input, None, ColorTarget::Rgb, 0.5);
     assert_eq!(names(&out), ["rg", "g"]);
   }
@@ -538,7 +541,7 @@ mod tests {
     assert_eq!(out[0].operands[0].as_name().unwrap(), b"PCS".as_slice());
     assert_eq!(nums(&out[1]), [0.299]);
     assert_eq!(out[1].operands[1].as_name().unwrap(), b"P1".as_slice());
-    // 資源側の下地色空間も書き換わる
+    // The underlying color space on the resource side is rewritten too
     let res_id = doc.add_object(resources);
     let _ = res_id;
     rewrite_pattern_colorspaces(&mut doc, ColorTarget::Gray, 0.5);

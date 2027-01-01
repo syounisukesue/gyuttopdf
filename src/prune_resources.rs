@@ -1,7 +1,8 @@
 use crate::*;
 
-// 未使用リソースの除去と、表示を変えない安全なデフォルト値の除去。
-// 共有リソース・AcroForm DR・解析不能コンテンツは安全側に倒して触らない。
+// Removal of unused resources and of safe default values that do not change
+// rendering. Shared resources, the AcroForm DR, and unparseable content are
+// left untouched, erring on the safe side.
 
 type UsedNames = HashMap<&'static [u8], HashSet<Vec<u8>>>;
 
@@ -62,13 +63,14 @@ fn collect_used_names(ops: &[Operation], used: &mut UsedNames) {
   }
 }
 
-// 使用中リソースの辞書が名前で参照する色空間を拾う。
-// 画像辞書の /ColorSpace /CS1 のような参照は演算子に現れないため、
-// ここで拾わないと剪定で色空間が欠ける。透明度グループの /CS、
-// シェーディングや SMask の中の参照、[/Pattern /CS1] のような
-// 色空間配列の下地色空間も同じ形で現れる。見つけていない形が
-// あっても欠けないよう、辞書と配列をたどって名前参照を広く拾う。
-// 自前の Resources の中はその資源の名前空間なのでたどらない。
+// Collect color spaces that dictionaries of used resources reference by
+// name. References like an image dictionary's /ColorSpace /CS1 never appear
+// in operators, so without this the color space would be pruned away. The
+// /CS of a transparency group, references inside shadings and SMasks, and
+// the underlying color space of arrays like [/Pattern /CS1] all appear in
+// the same shape. To stay safe even for shapes not yet seen, walk
+// dictionaries and arrays and collect name references broadly. A resource's
+// own Resources is its own namespace, so it is not walked.
 fn collect_name_refs(
   doc: &Document,
   obj: &Object,
@@ -115,8 +117,9 @@ fn collect_name_refs(
       }
     }
     Object::Array(a) => {
-      // 色空間配列の下地・代替色空間が名前で参照される形。
-      // Separation と DeviceN は色材名の次が代替色空間である
+      // The underlying or alternate color space of a color space array,
+      // referenced by name. For Separation and DeviceN, the alternate color
+      // space follows the colorant name.
       let family = a.first().and_then(|o| o.as_name().ok());
       let base_index = match family {
         Some(b"Pattern" | b"Indexed" | b"I") => Some(1),
@@ -150,8 +153,8 @@ fn collect_dict_colorspace(
   );
 }
 
-// 注釈やフォームの /DA はフォント名を含む。外観が無い場合に
-// 表示側が生成する外観で使われるため、使用中として数える。
+// The /DA of annotations and forms names a font. When there is no
+// appearance, the viewer's generated appearance uses it, so count it as used.
 fn collect_da_font(
   doc: &Document,
   dict: &Dictionary,
@@ -162,7 +165,7 @@ fn collect_da_font(
   };
   let text = String::from_utf8_lossy(da);
   let tokens: Vec<&str> = text.split_whitespace().collect();
-  // 形は /名前 サイズ Tf の3語
+  // The shape is the three tokens /name size Tf.
   for triple in tokens.windows(3) {
     if triple[2] == "Tf"
       && let Some(name) = triple[0].strip_prefix('/')
@@ -172,9 +175,9 @@ fn collect_da_font(
   }
 }
 
-// Resources を持たないストリームは、呼び出し側の資源を継承して描かれる。
-// その内容流が使う名前も使用中として数える。解析できなければ false を返し、
-// 呼び出し側は剪定そのものを見送る。
+// A stream without Resources is drawn inheriting the caller's resources.
+// Names its content stream uses also count as used. If it cannot be parsed,
+// return false and the caller skips pruning altogether.
 fn collect_inherited_stream_names(
   doc: &Document,
   stream_id: ObjectId,
@@ -190,15 +193,16 @@ fn collect_inherited_stream_names(
   true
 }
 
-// ページ内容流の演算子だけでは見えない使用名を、使用中リソースと
-// 注釈の外観ストリームからたどって補う。判断できない形があれば false。
+// Fill in used names that page content operators alone do not show, by
+// following used resources and annotation appearance streams. False when a
+// shape cannot be judged.
 fn expand_used_names(
   doc: &Document,
   page_id: ObjectId,
   page_res: Option<&Dictionary>,
   used: &mut UsedNames,
 ) -> bool {
-  // ページの透明度グループと、暗黙参照される Default* 色空間の参照先
+  // The page transparency group and the targets of implicitly referenced Default* color spaces.
   if let Some(page) = doc.objects.get(&page_id).and_then(dict_of)
     && let Some(group) = get(doc, page, b"Group")
   {
@@ -213,8 +217,9 @@ fn expand_used_names(
     }
   }
 
-  // 注釈の外観ストリーム。Resources が無ければページ資源を継承する。
-  // 注釈が解決できない形は、見落としを避けるため剪定を見送る
+  // Annotation appearance streams. Without Resources they inherit the page
+  // resources. An annotation shape that cannot be resolved skips pruning,
+  // to avoid missing a reference.
   if let Some(page) = doc.objects.get(&page_id).and_then(dict_of)
     && page.has(b"Annots")
   {
@@ -251,8 +256,9 @@ fn expand_used_names(
     }
   }
 
-  // 使用中リソースの辞書内参照と、Resources を持たないパターン・Type3 の内容流。
-  // 新しく増えた使用名がさらに参照を連れてくるため、増えなくなるまで繰り返す
+  // References inside used resource dictionaries, and the content streams
+  // of patterns and Type3 fonts without Resources. Newly found used names
+  // bring further references, so repeat until nothing is added.
   let mut visited: HashSet<ObjectId> = HashSet::new();
   loop {
     let before: usize = used.values().map(|set| set.len()).sum();
@@ -277,7 +283,7 @@ fn expand_used_names(
         let Some((id, resolved)) = deref(doc, obj) else {
           return false;
         };
-        // 色空間配列など、辞書でないエントリの名前参照も拾う
+        // Also collect name references from non-dictionary entries such as color space arrays.
         collect_name_refs(doc, resolved, used, 0, &mut HashSet::new());
         let Some(dict) = dict_of(resolved) else {
           continue;
@@ -286,8 +292,9 @@ fn expand_used_names(
         if !visited.insert(id) {
           continue;
         }
-        // Resources を持たない Form・パターンは呼び出し側の資源を継承する。
-        // 注釈外観やパターンの中から呼ばれる Form もここで拾う
+        // Forms and patterns without Resources inherit the caller's
+        // resources. Forms called from annotation appearances or patterns
+        // are picked up here too.
         if matches!(category, b"Pattern" | b"XObject")
           && let Object::Stream(stream) = resolved
           && !stream.dict.has(b"Resources")
@@ -295,7 +302,7 @@ fn expand_used_names(
         {
           return false;
         }
-        // ExtGState の SMask フォームが Resources を持たない場合も継承する
+        // An ExtGState SMask form without Resources also inherits.
         if category == b"ExtGState"
           && let Some(smask) = get(doc, dict, b"SMask").and_then(dict_of)
           && let Some(form) = smask.get(b"G").ok()
@@ -376,14 +383,14 @@ fn prune_resource_dict(
   ];
   for &cat in CATS {
     let Ok(Object::Dictionary(d)) = res.get_mut(cat) else {
-      continue; // 間接参照のカテゴリ辞書は共有リスクがあるため触らない
+      continue; // Indirect category dictionaries may be shared; leave them alone.
     };
     let used_set = used.get(cat);
     let drop_keys: Vec<Vec<u8>> = d
       .iter()
       .map(|(k, _)| k.clone())
       .filter(|k| {
-        // Default* ColorSpace は演算子名に出なくても暗黙参照されるため残す
+        // Default* color spaces are referenced implicitly even when no operator names them; keep them.
         if cat == b"ColorSpace"
           && matches!(
             k.as_slice(),
@@ -420,8 +427,8 @@ fn has_inline_resources_conflict(
   }
 }
 
-// ページ資源を剪定できるか判定し、使用名を集める。
-// 見送る場合は理由コードを返す。--analyze の集計と共用する。
+// Decide whether page resources can be pruned, and collect the used names.
+// When skipping, return a reason code. Shared with the --analyze tally.
 fn page_prune_plan(
   doc: &Document,
   page_id: ObjectId,
@@ -443,8 +450,8 @@ fn page_prune_plan(
     }
     collect_used_names(&ops, &mut used);
   }
-  // ページから直接呼ばれる Form のうち Resources を持たないものは
-  // 親資源を継承するため、ページ単位で見送る
+  // A Form called directly from the page without Resources inherits the
+  // parent resources, so skip the whole page.
   let page_res = page_resources(doc, page_id);
   let xobjs = resource_map(doc, page_res.as_ref(), b"XObject");
   let has_inheriting_form = used.get(b"XObject".as_slice()).is_some_and(|names| {
@@ -469,7 +476,7 @@ fn page_prune_plan(
   Ok((res_target, used))
 }
 
-/// --analyze 用に、剪定できるページ数と見送り理由を数える。
+/// For --analyze: count prunable pages and the reasons for skipping.
 pub(crate) fn assess_resource_pruning(doc: &Document) -> (usize, BTreeMap<String, usize>) {
   let ref_counts = count_ref_occurrences(doc);
   let mut eligible = 0;
@@ -483,8 +490,8 @@ pub(crate) fn assess_resource_pruning(doc: &Document) -> (usize, BTreeMap<String
   (eligible, skipped)
 }
 
-/// 単独所有のページ/Form 直属 Resources から未使用エントリを除去し、
-/// 安全なデフォルト値も剪定する。
+/// Remove unused entries from solely owned page/Form Resources, and prune
+/// safe default values as well.
 pub(crate) fn prune_unused_resources_and_defaults(
   doc: &mut Document,
   preserve_subset_explicit: bool,
@@ -492,7 +499,7 @@ pub(crate) fn prune_unused_resources_and_defaults(
   let ref_counts = count_ref_occurrences(doc);
   let mut removed = 0usize;
 
-  // 1. ページ直属 Resources の剪定。判定は page_prune_plan に寄せる
+  // 1. Prune page Resources. The decision lives in page_prune_plan.
   let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
   for page_id in &pages {
     let Ok((res_target, used)) = page_prune_plan(doc, *page_id, &ref_counts) else {
@@ -514,7 +521,7 @@ pub(crate) fn prune_unused_resources_and_defaults(
     }
   }
 
-  // 2. 安全なデフォルト値の除去 (PDF/A やサブセット整形時は明示維持を優先)
+  // 2. Remove safe default values (explicit values win for PDF/A and subset shaping).
   if !preserve_subset_explicit {
     let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in ids {
@@ -524,8 +531,9 @@ pub(crate) fn prune_unused_resources_and_defaults(
       let Some(d) = dict_of(obj) else { continue };
       let typ = get_name(doc, d, b"Type").map(|n| n.to_vec());
       let sub = get_name(doc, d, b"Subtype").map(|n| n.to_vec());
-      // Rotate は親 Pages から継承される。明示的な 0 を消すと親の回転が
-      // 効いて表示が変わるため、デフォルト値として扱わない
+      // Rotate is inherited from the parent Pages. Deleting an explicit 0
+      // would let the parent rotation take effect and change rendering, so
+      // it is not treated as a default value.
       let _ = typ;
       let drop_matrix = sub.as_deref() == Some(b"Form")
         && get_numbers(doc, d, b"Matrix", 6) == Some(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -578,7 +586,7 @@ mod tests {
     doc.trailer.set("Root", Object::Reference(cat));
 
     let n = prune_unused_resources_and_defaults(&mut doc, false);
-    assert_eq!(n, 2); // F2 + ProcSet。Rotate 0 は親の回転を打ち消すため残す
+    assert_eq!(n, 2); // F2 + ProcSet. Rotate 0 stays: it cancels the parent rotation.
     let pdict = doc.objects.get(&page).and_then(dict_of).unwrap();
     assert_eq!(pdict.get(b"Rotate").unwrap().as_i64().unwrap(), 0);
     let fonts = pdict
@@ -647,7 +655,7 @@ mod tests {
     );
     let f2 = doc
       .add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" });
-    // Resources を持たない外観ストリームはページ資源を継承する
+    // An appearance stream without Resources inherits the page resources.
     let appearance = doc.add_object(Stream::new(
       dictionary! { "Type" => "XObject", "Subtype" => "Form" },
       b"BT /F2 12 Tf (Note) Tj ET".to_vec(),

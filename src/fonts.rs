@@ -1,12 +1,12 @@
 use crate::*;
 
-// ---------- フォントのサブセット化 ----------
+// ---------- Font subsetting ----------
 
 pub(crate) struct FontJob {
   pub(crate) descendant_id: ObjectId,
   pub(crate) descriptor_id: Option<ObjectId>,
   pub(crate) font_file_id: ObjectId,
-  /// CID → GID (Identity なら None)
+  /// CID -> GID (None for Identity)
   pub(crate) cid_to_gid: Option<Vec<u16>>,
   pub(crate) used_cids: BTreeSet<u16>,
 }
@@ -18,8 +18,8 @@ pub(crate) fn subset_fonts(
   stats: &mut Stats,
 ) {
   promote_direct_font_dicts(doc);
-  // フォーム入力で後から文字を描く経路は、DAで指定されたフォントに
-  // ASCII範囲と既存の入力値を残すことで扱う。それ以外は見送る。
+  // Text drawn later by form input is handled by keeping the ASCII range
+  // and existing input values for the font named in DA. The rest is skipped.
   let form_fonts = match collect_form_fonts(doc) {
     Ok(v) => v,
     Err(msg) => {
@@ -28,7 +28,7 @@ pub(crate) fn subset_fonts(
     }
   };
 
-  // コンテンツを解析し、フォントごとの使用コードを集める
+  // Parse the content and collect the codes used per font
   let mut ctx_ops: Vec<CtxOps> = Vec::new();
   let mut fallback_used: HashMap<ObjectId, Vec<Vec<u8>>> = HashMap::new();
   let mut has_fallback = false;
@@ -40,21 +40,22 @@ pub(crate) fn subset_fonts(
       last_page = ctx.page;
     }
     let Some(ops) = parse_content(doc, ctx.stream_id) else {
-      // 厳密解析に失敗するストリームは、文字列だけ拾う走査で代替する。
-      // 書き換えはできないので単純フォント変換は見送る。
+      // A stream that fails strict parsing falls back to a scan that only
+      // picks up strings. It cannot be rewritten, so simple-font conversion is skipped.
       let (ok, font) = fallback_collect(doc, ctx, &mut fallback_used, last_font);
       last_font = font;
       if !ok {
-        stats.notes.push(format!(
-          "読めないコンテンツストリーム ({} {}) があるためフォントのサブセット化を見送った",
-          ctx.stream_id.0, ctx.stream_id.1
+        stats.notes.push(crate::msg!(
+          "fonts.unreadable_content_stream",
+          ctx.stream_id.0,
+          ctx.stream_id.1
         ));
         return;
       }
       has_fallback = true;
       continue;
     };
-    // 次のストリームへフォント状態を引き継ぐ (コンテンツ配列の分割対策)
+    // Carry the font state into the next stream (for split content arrays)
     {
       let fonts = resource_map(doc, ctx.resources.as_ref(), b"Font");
       for op in &ops {
@@ -92,17 +93,15 @@ pub(crate) fn subset_fonts(
             .and_then(|v| v.as_reference().ok());
           if let Some(n) = name {
             if !fonts.contains_key(n) {
-              // 資源辞書に無いフォント名は、継承された資源で
-              // 解決される可能性がある。使用グリフを確定できない。
+              // A font name missing from the resource dictionary may be resolved
+              // through inherited resources. The used glyphs cannot be pinned down.
               stats
                 .notes
-                .push("資源辞書に無いフォント名があるためサブセット化を見送った".into());
+                .push(crate::msg!("fonts.font_name_not_in_resources"));
               return;
             }
             if current.is_none() {
-              stats
-                .notes
-                .push("直接辞書のフォントがあるためサブセット化を見送った".into());
+              stats.notes.push(crate::msg!("fonts.direct_dict_font"));
               return;
             }
           }
@@ -149,29 +148,26 @@ pub(crate) fn subset_fonts(
   };
   if !form_fonts.is_empty() {
     if opts.subset_form_fonts {
-      stats.notes.push(
-        "フォーム用フォントはASCII範囲と既存の入力値だけ残した (日本語入力は欠ける場合がある)"
-          .into(),
-      );
+      stats.notes.push(crate::msg!("fonts.form_fonts_ascii_only"));
     } else {
-      stats.notes.push(format!(
-        "記入フォーム用フォント{}件をサブセット化の対象から外した (--subset-form-fonts で対象に含められる)",
+      stats.notes.push(crate::msg!(
+        "fonts.form_fonts_excluded",
         protected_form_fonts.len()
       ));
     }
   }
 
-  // 単純フォントを Type0 へ変換する (文字列は2バイト化される)
+  // Convert simple fonts to Type0 (strings become 2-byte)
   if has_fallback {
     stats
       .notes
-      .push("解析できないストリームがあるため単純フォント変換を見送った".into());
+      .push(crate::msg!("fonts.simple_font_skipped_unparseable"));
   } else {
     stats.type1_converted = convert_type1_fonts(doc, &used_codes, &protected_form_fonts, stats);
     convert_simple_fonts(doc, &mut ctx_ops, &used_codes, &protected_form_fonts, stats);
   }
 
-  // 使用CIDの収集。キーは Type0 フォント辞書のオブジェクトID。
+  // Collect used CIDs. The key is the Type0 font dictionary object ID.
   let mut used: HashMap<ObjectId, BTreeSet<u16>> = HashMap::new();
   for ctx in &ctx_ops {
     let fonts = resource_map(doc, ctx.resources.as_ref(), b"Font");
@@ -215,8 +211,8 @@ pub(crate) fn subset_fonts(
     }
   }
 
-  // 文書内の全Type0フォントを調べ、適格なものだけジョブ化する。
-  // 同じ FontFile2 を共有するフォントが1つでも不適格なら、そのファイルは触らない。
+  // Examine every Type0 font in the document and turn only eligible ones into jobs.
+  // If even one font sharing a FontFile2 is ineligible, leave that file alone.
   let mut jobs: Vec<FontJob> = Vec::new();
   let mut ineligible_files: HashSet<ObjectId> = HashSet::new();
   let type0_ids: Vec<ObjectId> = doc
@@ -246,8 +242,8 @@ pub(crate) fn subset_fonts(
       Err(None) => {}
     }
   }
-  // 対象外のフォント (単純フォント等) と FontFile2 を共有している場合も触らない。
-  // 共有先のグリフが消えて文字が欠けるため。
+  // Also leave it alone when the FontFile2 is shared with a font outside the scope (such as a simple font).
+  // Otherwise glyphs would vanish for the sharing font and characters would drop out.
   {
     let job_files: HashSet<ObjectId> = jobs.iter().map(|j| j.font_file_id).collect();
     let job_descriptors: HashSet<ObjectId> = jobs.iter().filter_map(|j| j.descriptor_id).collect();
@@ -299,16 +295,16 @@ pub(crate) fn subset_fonts(
   }
   jobs.retain(|j| !ineligible_files.contains(&j.font_file_id));
 
-  // FontFile2 ごとにまとめ、GIDの和集合で1回だけサブセット化する
+  // Group by FontFile2 and subset once with the union of GIDs
   let mut by_file: BTreeMap<ObjectId, Vec<FontJob>> = BTreeMap::new();
   for job in jobs {
     by_file.entry(job.font_file_id).or_default().push(job);
   }
 
   for (file_id, file_jobs) in by_file {
-    // 同じ子孫フォントを共有する Type0 フォントが複数あると、
-    // CIDToGIDMap を後から上書きして先の使用グリフが消える。
-    // 子孫フォントごとに使用CIDを統合してから処理する。
+    // When several Type0 fonts share a descendant font, overwriting the
+    // CIDToGIDMap later would erase glyphs used by the earlier ones.
+    // Merge the used CIDs per descendant font before processing.
     let mut merged: BTreeMap<ObjectId, FontJob> = BTreeMap::new();
     for job in file_jobs {
       match merged.get_mut(&job.descendant_id) {
@@ -323,7 +319,10 @@ pub(crate) fn subset_fonts(
       .objects
       .get(&file_id)
       .and_then(|o| o.as_stream().ok())
-      .and_then(|s| s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok())
+      .and_then(|s| {
+        s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+          .ok()
+      })
     else {
       continue;
     };
@@ -344,9 +343,7 @@ pub(crate) fn subset_fonts(
     let gid_list: Vec<u16> = gids.iter().copied().collect();
     let remapper = subsetter::GlyphRemapper::new_from_glyphs_sorted(&gid_list);
     let Ok(mut subset) = subsetter::subset(&font_bytes, 0, &remapper) else {
-      stats
-        .notes
-        .push("サブセット化に失敗したフォントをそのまま残した".into());
+      stats.notes.push(crate::msg!("fonts.subset_failed_kept"));
       continue;
     };
 
@@ -357,7 +354,7 @@ pub(crate) fn subset_fonts(
       subset = stripped;
     }
 
-    // 各フォントの新しい CIDToGIDMap を作る (ページ側のCIDは変えない)
+    // Build each font's new CIDToGIDMap (page-side CIDs stay unchanged)
     let mut new_maps: Vec<(ObjectId, Vec<u8>)> = Vec::new();
     let mut maps_len = 0usize;
     for job in &file_jobs {
@@ -404,8 +401,8 @@ pub(crate) fn collect_cids(
   font_id: ObjectId,
   bytes: &[u8],
 ) {
-  // Identity-H/V 前提で2バイトずつ。対象フォント側で Encoding を確認するので、
-  // ここでは数えるだけ。奇数バイトの末尾は無視する。
+  // Two bytes at a time, assuming Identity-H/V. Encoding is checked on
+  // the target font side, so this only counts. An odd trailing byte is ignored.
   let set = used.entry(font_id).or_default();
   for pair in bytes.as_chunks::<2>().0 {
     set.insert(u16::from_be_bytes([pair[0], pair[1]]));
@@ -428,16 +425,16 @@ fn type0_font_file2(doc: &Document, font_id: ObjectId) -> Option<ObjectId> {
   descriptor.get(b"FontFile2").ok()?.as_reference().ok()
 }
 
-/// Ok(Some(job)): 適格。Ok(None): 対象外で問題なし。
-/// Err(Some(file_id)): そのFontFileを共有する他フォントも含めて触るな。
-/// Err(None): 対象外。
+/// Ok(Some(job)): eligible. Ok(None): out of scope, no problem.
+/// Err(Some(file_id)): do not touch this FontFile or other fonts sharing it.
+/// Err(None): out of scope.
 pub(crate) fn font_job(
   doc: &Document,
   font_id: ObjectId,
   used_cids: Option<&BTreeSet<u16>>,
 ) -> Result<Option<FontJob>, Option<ObjectId>> {
   let font = doc.objects.get(&font_id).and_then(dict_of).ok_or(None)?;
-  // Encoding は Identity-H/V のみ (コード=CIDが保証される)
+  // Encoding is Identity-H/V only (code = CID is guaranteed)
   let encoding_ok = matches!(
     get_name(doc, font, b"Encoding"),
     Some(b"Identity-H") | Some(b"Identity-V")
@@ -455,7 +452,7 @@ pub(crate) fn font_job(
     .and_then(dict_of)
     .ok_or(None)?;
   if get_name(doc, descendant, b"Subtype") != Some(b"CIDFontType2".as_slice()) {
-    // CIDFontType0 (CFF) や Type1 系は今回対象外
+    // CIDFontType0 (CFF) and Type1 fonts are out of scope here
     return Err(None);
   }
   let descriptor_id = descendant
@@ -474,18 +471,20 @@ pub(crate) fn font_job(
     return Err(Some(font_file_id));
   }
   let Some(used) = used_cids.filter(|u| !u.is_empty()) else {
-    // 使われていないフォント。共有ファイルの他フォントの都合で
-    // グリフが消えると困るので、このファイルは触らない。
+    // An unused font. Do not touch this file, or glyphs could vanish
+    // for another font sharing it.
     return Err(Some(font_file_id));
   };
   let cid_to_gid = match descendant.get(b"CIDToGIDMap") {
-    Err(_) => None, // 既定は Identity
+    Err(_) => None, // default is Identity
     Ok(obj) => {
       let (_, resolved) = deref(doc, obj).ok_or(Some(font_file_id))?;
       match resolved {
         Object::Name(n) if n == b"Identity" => None,
         Object::Stream(s) => {
-          let data = s.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).map_err(|_| Some(font_file_id))?;
+          let data = s
+            .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+            .map_err(|_| Some(font_file_id))?;
           Some(
             data
               .as_chunks::<2>()

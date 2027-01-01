@@ -1,6 +1,6 @@
 use crate::*;
 
-// ---------- ストリームの再圧縮 ----------
+// ---------- Stream recompression ----------
 
 pub(crate) fn brotli_compress(plain: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
@@ -33,18 +33,18 @@ pub(crate) fn recompress_streams(
     if matches!(typ, Some(b"XRef") | Some(b"ObjStm")) {
       continue;
     }
-    // PDF/A では XMP メタデータストリームを圧縮できない
+    // Under PDF/A, the XMP metadata stream must not be compressed
     if keep_metadata_plain && typ == Some(b"Metadata") {
       continue;
     }
     let filters = filter_names(&stream);
     if !decodable(&filters) {
-      continue; // DCT/JPX/JBIG2/CCITT はそのまま
+      continue; // leave DCT/JPX/JBIG2/CCITT as-is
     }
     let plain = match decompress_stream_limited(&stream, MAX_STREAM_DECOMPRESSED_BYTES) {
       Ok(v) => v,
       Err(e) => {
-        if e.contains("上限") {
+        if e.contains("上限") || e.contains("limit") {
           skipped_large += 1;
         }
         continue;
@@ -81,16 +81,16 @@ pub(crate) fn recompress_streams(
     }
   }
   if skipped_large > 0 {
-    stats.notes.push(format!(
-      "展開サイズ上限を超えるストリーム{skipped_large}件の再圧縮を見送った"
-    ));
+    stats
+      .notes
+      .push(crate::msg!("streams.skipped_large", skipped_large));
   }
 }
 
-// ---------- xref ストリームの圧縮 ----------
+// ---------- Xref stream compression ----------
 
-/// 末尾の xref ストリーム (無圧縮) を Flate + PNG予測子で圧縮し直す。
-/// 形が想定と違う場合は None を返し、元のバイト列を使う。
+/// Recompress the trailing xref stream (uncompressed) with Flate + PNG predictor.
+/// If the shape is not as expected, return None and use the original bytes.
 pub(crate) fn compress_xref_stream(bytes: &[u8]) -> Option<Vec<u8>> {
   let startxref_pos = rfind(bytes, b"startxref")?;
   let offset: usize = std::str::from_utf8(&bytes[startxref_pos + 9..])
@@ -105,17 +105,17 @@ pub(crate) fn compress_xref_stream(bytes: &[u8]) -> Option<Vec<u8>> {
     return None;
   }
   let tail = &bytes[offset..startxref_pos];
-  // 辞書は stream キーワードの前にある
+  // The dictionary is before the stream keyword
   let stream_kw = find(tail, b"stream")?;
   let dict = &tail[..stream_kw];
   if find(dict, b"/Type/XRef").is_none() && find(dict, b"/Type /XRef").is_none() {
     return None;
   }
   if find(dict, b"/Filter").is_some() {
-    return None; // 既に圧縮されている
+    return None; // already compressed
   }
   let length = parse_dict_int(dict, b"/Length")? as usize;
-  // /W [a b c] から1行のバイト数を得る
+  // Get the bytes per row from /W [a b c]
   let w_pos = find(dict, b"/W")?;
   let w_open = find(&dict[w_pos..], b"[")? + w_pos;
   let w_close = find(&dict[w_open..], b"]")? + w_open;
@@ -139,7 +139,7 @@ pub(crate) fn compress_xref_stream(bytes: &[u8]) -> Option<Vec<u8>> {
   if data.len() % columns != 0 {
     return None;
   }
-  // PNG予測子 (Up): 各行を前の行との差分にする
+  // PNG predictor (Up): make each row the difference from the previous row
   let mut predicted = Vec::with_capacity(data.len() + data.len() / columns);
   let mut prev = vec![0u8; columns];
   for row in data.chunks_exact(columns) {
@@ -153,7 +153,7 @@ pub(crate) fn compress_xref_stream(bytes: &[u8]) -> Option<Vec<u8>> {
   if compressed.len() + 64 >= length {
     return None;
   }
-  // 辞書を書き換える: /Length の差し替えと /Filter の追加
+  // Rewrite the dictionary: replace /Length and add /Filter
   let mut new_dict = dict.to_vec();
   let len_pos = find(&new_dict, b"/Length")?;
   let mut num_start = len_pos + 7;
@@ -196,7 +196,8 @@ pub(crate) fn parse_dict_int(dict: &[u8], key: &[u8]) -> Option<i64> {
   digits.parse().ok()
 }
 
-/// BrotliDecode 拡張 (EXTN-BROTLI-1) の DeveloperExtensions 宣言をカタログへ足す。
+/// Add the DeveloperExtensions declaration for the BrotliDecode extension
+/// (EXTN-BROTLI-1) to the catalog.
 pub(crate) fn add_brotli_extension(doc: &mut Document) {
   let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(|o| o.as_reference()) else {
     return;
@@ -227,7 +228,7 @@ pub(crate) fn add_brotli_extension(doc: &mut Document) {
   }
 }
 
-// ---------- 共通ヘルパー ----------
+// ---------- Common helpers ----------
 
 pub(crate) fn deref<'a>(
   doc: &'a Document,
@@ -252,7 +253,7 @@ pub(crate) fn dict_of_mut(obj: &mut Object) -> Option<&mut Dictionary> {
   }
 }
 
-/// 辞書の値を参照解決して返す。
+/// Return a dictionary value with references resolved.
 pub(crate) fn get<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
   let v = dict.get(key).ok()?;
   deref(doc, v).map(|(_, o)| o)
@@ -312,7 +313,7 @@ pub(crate) fn normalize_filter(f: &[u8]) -> Vec<u8> {
   }
 }
 
-/// lopdfが解けるフィルタだけかどうか。
+/// Whether the filters are only ones lopdf can decode.
 pub(crate) fn decodable(filters: &[Vec<u8>]) -> bool {
   filters.iter().all(|f| {
     matches!(
@@ -322,16 +323,16 @@ pub(crate) fn decodable(filters: &[Vec<u8>]) -> bool {
   })
 }
 
-// ---------- メタデータ除去 ----------
+// ---------- Metadata removal ----------
 
-// ---------- コンテンツ文脈の収集 ----------
+// ---------- Content context collection ----------
 
-/// 1つのコンテンツストリームと、その資源辞書。
+/// One content stream and its resource dictionary.
 pub(crate) struct Context {
   pub(crate) stream_id: ObjectId,
   pub(crate) resources: Option<Dictionary>,
-  /// ページのコンテンツ配列の一部なら、そのページID。
-  /// 配列の途中で演算子が分割されることがあるため、状態の引継ぎに使う。
+  /// If part of a page's content array, that page ID.
+  /// Operators can be split across the array, so this carries state over.
   pub(crate) page: Option<ObjectId>,
 }
 
@@ -366,7 +367,7 @@ pub(crate) fn collect_contexts(doc: &Document) -> Vec<Context> {
       });
     }
   }
-  // Form XObject / タイリングパターン (注釈の外観ストリームを含む)
+  // Form XObjects / tiling patterns (including annotation appearance streams)
   for (id, obj) in &doc.objects {
     let Object::Stream(s) = obj else { continue };
     let subtype = s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
@@ -380,7 +381,7 @@ pub(crate) fn collect_contexts(doc: &Document) -> Vec<Context> {
       });
     }
   }
-  // Type3 フォントの CharProcs
+  // CharProcs of Type3 fonts
   for obj in doc.objects.values() {
     let Some(d) = dict_of(obj) else { continue };
     if get_name(doc, d, b"Subtype") != Some(b"Type3".as_slice()) {
@@ -411,7 +412,7 @@ pub(crate) fn parse_content(doc: &Document, stream_id: ObjectId) -> Option<Vec<O
   Content::decode_strict(&data).ok().map(|c| c.operations)
 }
 
-/// 資源辞書のカテゴリ (Font / XObject / ColorSpace) を名前→オブジェクトに展開する。
+/// Expand a resource dictionary category (Font / XObject / ColorSpace) into name-to-object pairs.
 pub(crate) fn resource_map<'a>(
   doc: &'a Document,
   resources: Option<&'a Dictionary>,

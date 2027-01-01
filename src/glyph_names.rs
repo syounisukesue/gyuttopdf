@@ -1,12 +1,12 @@
-// グリフ名と単純フォント用符号化の表。
+// Tables of glyph names and simple-font encodings.
 //
-// AGL は Adobe Glyph List (adobe-type-tools/agl-aglfn, BSDライセンス) から生成し、
-// 行数削減のため詰めた文字列で持つ。WinAnsi は Windows code page 1252、
-// MacRoman は Mac OS Roman、StandardEncoding は ISO 32000 Annex D の表。
+// The AGL table is generated from the Adobe Glyph List (adobe-type-tools/agl-aglfn, BSD license)
+// and stored as a packed string to save lines. WinAnsi is Windows code page 1252,
+// MacRoman is Mac OS Roman, and StandardEncoding is the ISO 32000 Annex D table.
 
 use std::sync::OnceLock;
 
-/// グリフ名 → Unicodeコードポイント列
+/// Glyph name -> Unicode code point sequence
 pub(crate) fn agl(name: &str) -> Option<Vec<u32>> {
   static TABLE: OnceLock<Vec<(&str, Vec<u32>)>> = OnceLock::new();
   let table = TABLE.get_or_init(|| {
@@ -36,7 +36,7 @@ fn packed_u32(data: &str, index: usize) -> Option<u32> {
   }
 }
 
-/// WinAnsiEncoding のコード → Unicode
+/// WinAnsiEncoding code -> Unicode
 pub(crate) fn win_ansi(code: u8) -> Option<u32> {
   match code {
     0x20..=0x7E | 0xA0..=0xFF => Some(code as u32),
@@ -45,12 +45,12 @@ pub(crate) fn win_ansi(code: u8) -> Option<u32> {
   }
 }
 
-/// MacRomanEncoding のコード → Unicode
+/// MacRomanEncoding code -> Unicode
 pub(crate) fn mac_roman(code: u8) -> Option<u32> {
   packed_u32(MAC_ROMAN_DATA, code as usize)
 }
 
-/// StandardEncoding のコード → グリフ名
+/// StandardEncoding code -> glyph name
 pub(crate) fn standard_name(code: u8) -> &'static str {
   STANDARD_DATA
     .split_whitespace()
@@ -58,7 +58,7 @@ pub(crate) fn standard_name(code: u8) -> &'static str {
     .unwrap_or(".notdef")
 }
 
-/// PDFDocEncoding のコード → Unicode
+/// PDFDocEncoding code -> Unicode
 pub(crate) fn pdf_doc(code: u8) -> Option<u32> {
   match code {
     0x09 | 0x0A | 0x0D | 0x20..=0x7E | 0xA1..=0xFF => Some(code as u32),
@@ -69,7 +69,7 @@ pub(crate) fn pdf_doc(code: u8) -> Option<u32> {
   }
 }
 
-/// MacExpertEncoding のコード → グリフ名
+/// MacExpertEncoding code -> glyph name
 pub(crate) fn mac_expert_name(code: u8) -> &'static str {
   for entry in MAC_EXPERT_DATA.split(';') {
     if let Some((hex, name)) = entry.split_once('=')
@@ -99,7 +99,7 @@ const MAC_EXPERT_DATA: &str = concat!(
   "F2=Ecircumflexsmall;F3=Edieresissmall;F4=Igravesmall;F5=Iacutesmall;F6=Icircumflexsmall;F7=Idieresissmall;F8=Ethsmall;F9=Ntildesmall;FA=Ogravesmall;FB=Oacutesmall;",
   "FC=Ocircumflexsmall;FD=Otildesmall;FE=Odieresissmall;FF=OEsmall",
 );
-/// post テーブル形式2.0の Macintosh 標準グリフ順
+/// Macintosh standard glyph order for post table format 2.0
 pub(crate) fn mac_glyph_name(index: usize) -> &'static str {
   MAC_GLYPH_ORDER_DATA
     .split_whitespace()

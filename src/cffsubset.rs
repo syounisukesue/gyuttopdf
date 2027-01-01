@@ -2,12 +2,12 @@ use crate::cffbuild::subset_cff;
 use crate::cffread::parse_cff;
 use crate::*;
 
-// ---------- CIDFontType0 (CFF) フォントのサブセット化 ----------
+// ---------- Subsetting of CIDFontType0 (CFF) fonts ----------
 //
-// Type0 / Identity-H・V / CIDFontType0 / FontFile3 (CIDFontType0C) が対象。
-// 使用CIDはコンテンツから集め、同じ FontFile3 を共有するフォントは
-// 使用CIDの和集合で1回だけ処理する。共有先に不適格なフォントが
-// 混ざる場合は、そのファイルには触らない。
+// Targets Type0 / Identity-H and -V / CIDFontType0 / FontFile3 (CIDFontType0C).
+// Used CIDs are collected from the content, and fonts sharing one FontFile3
+// are processed once with the union of used CIDs. If an ineligible font
+// shares the file, that file is left alone.
 
 struct CffJob {
   type0_id: ObjectId,
@@ -17,8 +17,8 @@ struct CffJob {
 
 type CollectedCids = (HashMap<ObjectId, BTreeSet<u16>>, HashSet<ObjectId>);
 
-/// 使用CIDを Type0 フォントごとに集める。
-/// 確定できない場合は None (全体を見送る)。
+/// Collect used CIDs per Type0 font.
+/// None when they cannot be pinned down (skip everything).
 fn collect_used_cids(
   doc: &Document,
   contexts: &[Context],
@@ -40,7 +40,7 @@ fn collect_used_cids(
       if !ok {
         stats
           .notes
-          .push("読めないコンテンツストリームがあるためCFFフォントのサブセット化を見送った".into());
+          .push(crate::msg!("cffsubset.unreadable_stream_skipped"));
         return None;
       }
       continue;
@@ -56,15 +56,13 @@ fn collect_used_cids(
             .and_then(|v| v.as_reference().ok());
           if let Some(n) = name {
             if !fonts.contains_key(n) {
-              stats.notes.push(
-                "資源辞書に無いフォント名があるためCFFフォントのサブセット化を見送った".into(),
-              );
+              stats
+                .notes
+                .push(crate::msg!("cffsubset.font_name_not_in_resources"));
               return None;
             }
             if current.is_none() {
-              stats
-                .notes
-                .push("直接辞書のフォントがあるためCFFフォントのサブセット化を見送った".into());
+              stats.notes.push(crate::msg!("cffsubset.direct_dict_font"));
               return None;
             }
           }
@@ -128,8 +126,8 @@ fn type0_font_file3(doc: &Document, font_id: ObjectId) -> Option<ObjectId> {
   descriptor.get(b"FontFile3").ok()?.as_reference().ok()
 }
 
-/// 対象フォントなら (FontFile3 のID) を返す。
-/// Err(Some(file_id)) は、そのファイルを共有する他フォントも触るな、という意味。
+/// For a target font, return the FontFile3 ID.
+/// Err(Some(file_id)) means do not touch other fonts sharing that file either.
 fn cff_job(
   doc: &Document,
   font_id: ObjectId,
@@ -170,7 +168,7 @@ fn cff_job(
     return Err(Some(file_id));
   }
   let Some(used) = used_cids.filter(|u| !u.is_empty()) else {
-    // 使われていないフォント。共有ファイルのグリフが消えると困る
+    // An unused font. Glyphs in the shared file must not vanish
     return Err(Some(file_id));
   };
   let mut used_cids = used.clone();
@@ -223,7 +221,7 @@ pub(crate) fn subset_cff_fonts(
       Err(None) => {}
     }
   }
-  // 対象外の辞書から同じ FontFile3 が参照されていたら触らない
+  // If the same FontFile3 is referenced from a dictionary outside the scope, leave it alone
   {
     let job_files: HashSet<ObjectId> = jobs.iter().map(|j| j.file_id).collect();
     let mut referenced: HashMap<ObjectId, usize> = HashMap::new();
@@ -258,7 +256,7 @@ pub(crate) fn subset_cff_fonts(
     for obj in doc.objects.values() {
       walk(obj, &job_files, &mut referenced, 0);
     }
-    // ジョブ側の参照数と一致しないファイルは、他からも使われている
+    // A file whose reference count does not match the jobs is used elsewhere too
     let mut job_refs: HashMap<ObjectId, usize> = HashMap::new();
     for job in &jobs {
       *job_refs.entry(job.file_id).or_default() += 1;
@@ -271,7 +269,7 @@ pub(crate) fn subset_cff_fonts(
   }
   jobs.retain(|j| !ineligible_files.contains(&j.file_id));
 
-  // FontFile3 ごとに使用CIDを統合して1回だけ処理する
+  // Merge used CIDs per FontFile3 and process once
   let mut by_file: BTreeMap<ObjectId, (Vec<ObjectId>, BTreeSet<u16>)> = BTreeMap::new();
   for job in jobs {
     let entry = by_file.entry(job.file_id).or_default();
@@ -285,10 +283,11 @@ pub(crate) fn subset_cff_fonts(
       continue;
     };
     let original_stream_len = stream.content.len();
-    let Some(font_bytes) = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok() else {
-      stats
-        .notes
-        .push("CFFフォントを読めないためそのまま残した".into());
+    let Some(font_bytes) = stream
+      .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+      .ok()
+    else {
+      stats.notes.push(crate::msg!("cffsubset.unreadable_kept"));
       continue;
     };
     let subset = match parse_cff(&font_bytes).and_then(|font| subset_cff(&font, &used_cids)) {
@@ -296,7 +295,7 @@ pub(crate) fn subset_cff_fonts(
       Err(msg) => {
         stats
           .notes
-          .push(format!("CFFフォントのサブセット化を見送った: {msg}"));
+          .push(crate::msg!("cffsubset.subset_skipped", msg));
         continue;
       }
     };

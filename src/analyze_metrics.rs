@@ -1,7 +1,7 @@
 use crate::*;
 use serde::Serialize;
 
-// --analyze の詳細計測エントリポイント・フィルタ集計・冗長状態推定。
+// Detailed --analyze measurements: entry point, filter totals, redundant-state estimate.
 
 #[derive(Default, Serialize)]
 pub(crate) struct RedundantStateMetrics {

@@ -5,13 +5,13 @@ pub(crate) enum ImageKind {
   Rgb,
   Cmyk,
   Lab([f64; 3], [f64; 4]),
-  /// パレット (RGB の並び) と基底のチャンネル数
+  /// Palette (RGB sequence) and base channel count
   Indexed(Vec<u8>, usize),
 }
 
-/// ColorSpace から画像の種類を決める。
-/// ICCBased は Alternate と成分数で、CalRGB/CalGray はそのまま扱う。
-/// ICCプロファイル自体は落として Device 系にする (sRGB前提)。
+/// Decide the image kind from ColorSpace.
+/// ICCBased is decided by Alternate and component count; CalRGB/CalGray are taken as-is.
+/// The ICC profile itself is dropped in favor of a Device space (assuming sRGB).
 pub(crate) fn image_kind(doc: &Document, dict: &Dictionary) -> Option<ImageKind> {
   let cs = get(doc, dict, b"ColorSpace")?;
   kind_of_colorspace(doc, cs)
@@ -76,7 +76,7 @@ pub(crate) fn kind_of_colorspace(doc: &Document, cs: &Object) -> Option<ImageKin
   }
 }
 
-/// 生画素を 8bit の Gray / RGB へ展開する。
+/// Expand raw pixels to 8-bit Gray / RGB.
 pub(crate) fn expand_pixels(
   raw: &[u8],
   width: u32,
@@ -91,7 +91,7 @@ pub(crate) fn expand_pixels(
     ImageKind::Cmyk => 4,
     ImageKind::Indexed(..) => 1,
   };
-  // 成分値を 8bit へそろえる (行単位のパディングに注意)
+  // Align component values to 8-bit (mind per-row padding)
   let row_components = width as usize * src_channels;
   let row_bits = row_components * bpc as usize;
   let row_bytes = row_bits.div_ceil(8);
@@ -116,7 +116,7 @@ pub(crate) fn expand_pixels(
           let byte = row_data[bit / 8];
           let shift = 8 - bpc as usize - (bit % 8);
           let value = (byte >> shift) & (mask as u8);
-          // Indexed の添字はスケールしない
+          // Do not scale Indexed indices
           if matches!(kind, ImageKind::Indexed(..)) {
             components.push(value);
           } else {
@@ -181,15 +181,15 @@ pub(crate) fn expand_pixels(
   }
 }
 
-/// フィルタ列の最後が DCTDecode のとき、それより前のフィルタだけ解いて
-/// JPEG 本体を取り出す。
+/// When the last filter is DCTDecode, decode only the filters before it and
+/// extract the JPEG body.
 pub(crate) fn strip_to_dct(stream: &Stream, filters: &[Vec<u8>]) -> Result<Vec<u8>, String> {
   let pre = &filters[..filters.len() - 1];
   if pre.is_empty() {
     return Ok(stream.content.clone());
   }
   if !decodable(pre) {
-    return Err("JPEGの前段フィルタを解けない画像を残した".into());
+    return Err(crate::msg!("image_pixels.jpeg_pre_filter_kept"));
   }
   let mut clone = stream.clone();
   if pre.len() == 1 {
@@ -207,10 +207,10 @@ pub(crate) fn strip_to_dct(stream: &Stream, filters: &[Vec<u8>]) -> Result<Vec<u
     );
   }
   decompress_stream_limited(&clone, MAX_STREAM_DECOMPRESSED_BYTES)
-    .map_err(|e| format!("二重ラップJPEGを剥がせない: {e}"))
+    .map_err(|e| crate::msg!("image_pixels.double_wrapped_jpeg", e))
 }
 
-/// JPEG の SOF マーカーから成分数を読む。
+/// Read the component count from the JPEG SOF marker.
 pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
   if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
     return None;
@@ -222,9 +222,9 @@ pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
     }
     let marker = data[i + 1];
     if marker == 0xda {
-      return None; // SOS まで来たら SOF が無い
+      return None; // reaching SOS means there is no SOF
     }
-    // RSTn と TEM は長さを持たない
+    // RSTn and TEM have no length
     if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
       i += 2;
       continue;
@@ -233,9 +233,9 @@ pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
     if len < 2 || i + 2 + len > data.len() {
       return None;
     }
-    // SOF0-15 (DHT/JPG/DAC を除く)
+    // SOF0-15 (excluding DHT/JPG/DAC)
     if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-      // 精度1 + 高さ2 + 幅2 の次が成分数
+      // The component count follows precision (1), height (2), and width (2)
       return data.get(i + 2 + 2 + 5).copied();
     }
     i += 2 + len;
@@ -243,7 +243,7 @@ pub(crate) fn jpeg_components(data: &[u8]) -> Option<u8> {
   None
 }
 
-/// Adobe APP14 (0xEE) マーカーの transform 値 (0=CMYK, 1=YCbCr, 2=YCCK) を返す。
+/// Return the transform value (0=CMYK, 1=YCbCr, 2=YCCK) of the Adobe APP14 (0xEE) marker.
 pub(crate) fn jpeg_adobe_transform(data: &[u8]) -> Option<u8> {
   if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
     return None;
@@ -345,7 +345,7 @@ pub(crate) fn encode_jpeg(
     Sampling::S422 => jpeg_encoder::SamplingFactor::R_4_2_2,
     Sampling::S420 => jpeg_encoder::SamplingFactor::R_4_2_0,
   });
-  // ハフマン表を最適化する (mozjpeg 相当の小さな稼ぎ)
+  // Optimize the Huffman tables (a small gain, as in mozjpeg)
   encoder.set_optimized_huffman_tables(true);
   if channels == 1 {
     let gray = img.to_luma8();
@@ -356,7 +356,7 @@ pub(crate) fn encode_jpeg(
         gray.height() as u16,
         jpeg_encoder::ColorType::Luma,
       )
-      .map_err(|e| format!("JPEG化に失敗: {e}"))?;
+      .map_err(|e| crate::msg!("image_pixels.jpeg_encode_failed", e))?;
   } else {
     let rgb = img.to_rgb8();
     encoder
@@ -366,7 +366,7 @@ pub(crate) fn encode_jpeg(
         rgb.height() as u16,
         jpeg_encoder::ColorType::Rgb,
       )
-      .map_err(|e| format!("JPEG化に失敗: {e}"))?;
+      .map_err(|e| crate::msg!("image_pixels.jpeg_encode_failed", e))?;
   }
   Ok(buf)
 }
@@ -388,7 +388,7 @@ mod tests {
           .unwrap()
           .to_rgb8();
         let p = img.get_pixel(4, 4);
-        // 既知解は赤。反転を誤るとシアンになる
+        // The known answer is red. Getting the inversion wrong makes it cyan
         assert!(p[0] > 200 && p[1] < 80 && p[2] < 80, "pixel {p:?}");
       }
     }

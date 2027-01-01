@@ -1,12 +1,13 @@
 use crate::*;
 
-// タグ付きPDFの構造ツリー除去。
+// Structure tree removal for tagged PDFs.
 //
-// Ghostscript の pdfwrite は構造ツリーを持ち越さないため、
-// タグ付きPDFではここが大きな差になる。落とすとアクセシビリティ情報
-// (読み上げ順、代替テキスト) が消えるので、明示指定の場合だけ行う。
+// Ghostscript's pdfwrite does not carry the structure tree over, so this is
+// a large difference for tagged PDFs. Dropping it removes accessibility
+// information (reading order, alternate text), so it runs only when
+// explicitly requested.
 
-/// 構造ツリーと marked content を落とす。落とした要素数を返す。
+/// Drop the structure tree and marked content. Returns the number of elements removed.
 pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize {
   let mut removed = 0;
   if let Ok(catalog) = doc.catalog_mut() {
@@ -16,7 +17,7 @@ pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize
       }
     }
   }
-  // ページと注釈の構造への参照を落とす
+  // Drop structure references from pages and annotations.
   for obj in doc.objects.values_mut() {
     if let Some(d) = dict_of_mut(obj) {
       for key in [b"StructParents".as_slice(), b"StructParent"] {
@@ -26,8 +27,8 @@ pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize
       }
     }
   }
-  // コンテンツストリームから marked content 演算子を落とす。
-  // /OC (レイヤー) の BDC は表示に効くので残す。
+  // Drop marked-content operators from content streams. An /OC (layer)
+  // BDC affects rendering, so it stays.
   let mut seen: HashSet<ObjectId> = HashSet::new();
   for ctx in contexts {
     if !seen.insert(ctx.stream_id) {
@@ -43,7 +44,7 @@ pub(crate) fn strip_structure(doc: &mut Document, contexts: &[Context]) -> usize
       continue;
     }
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
-    let mut depth: Vec<bool> = Vec::new(); // true = 残した BDC/BMC
+    let mut depth: Vec<bool> = Vec::new(); // true = kept BDC/BMC
     for op in ops {
       match op.operator.as_str() {
         "BDC" => {

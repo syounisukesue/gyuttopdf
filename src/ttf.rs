@@ -1,7 +1,7 @@
 use crate::*;
 
 pub(crate) fn agl_lookup(name: &str) -> Option<Vec<u32>> {
-  // AGL仕様: ピリオド以降は異体字の接尾辞として落とす
+  // AGL rule: drop everything from the period on as a variant suffix
   let base = name.split('.').next().unwrap_or(name);
   if let Some(hex) = base.strip_prefix("uni")
     && hex.len() % 4 == 0
@@ -186,7 +186,7 @@ pub(crate) fn parse_cmap_subtable(font: &[u8], sub: usize, map: &mut HashMap<u32
 }
 
 pub(crate) fn parse_post(font: &[u8], off: usize, _len: usize, info: &mut TtfInfo) {
-  // 形式2.0だけグリフ名を持つ。2.5/3.0は名前なし。
+  // Only format 2.0 has glyph names. 2.5/3.0 have none.
   if be32(font, off) != Some(0x0002_0000) {
     return;
   }
@@ -196,7 +196,7 @@ pub(crate) fn parse_post(font: &[u8], off: usize, _len: usize, info: &mut TtfInf
   let index_off = off + 36;
   let mut names: Vec<Vec<u8>> = Vec::new();
   let mut pos = index_off + num_glyphs * 2;
-  // 文字列は必要になるまで読む (最大で num_glyphs 件)
+  // Read strings only as needed (at most num_glyphs)
   for _ in 0..num_glyphs {
     let Some(&n) = font.get(pos) else { break };
     let start = pos + 1;
@@ -221,8 +221,8 @@ pub(crate) fn parse_post(font: &[u8], off: usize, _len: usize, info: &mut TtfInf
   }
 }
 
-/// 元の ToUnicode CMap から コード→Unicode を読む。
-/// 読めない形なら None (変換を見送る)。
+/// Read code -> Unicode from the original ToUnicode CMap.
+/// None for an unreadable form (conversion is skipped).
 pub(crate) fn parse_tounicode(
   doc: &Document,
   font: &Dictionary,
@@ -232,10 +232,12 @@ pub(crate) fn parse_tounicode(
   };
   let (_, resolved) = deref(doc, obj)?;
   let stream = resolved.as_stream().ok()?;
-  let data = stream.decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES).ok()?;
+  let data = stream
+    .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
+    .ok()?;
   let text = String::from_utf8_lossy(&data);
   let mut map: HashMap<u8, Vec<u32>> = HashMap::new();
-  // <XX> <YYYY...> の組と、bfrange の <XX> <YY> <ZZZZ> / [<..> <..>] を拾う
+  // Pick up <XX> <YYYY...> pairs and bfrange <XX> <YY> <ZZZZ> / [<..> <..>] forms
   let tokens: Vec<&str> = text.split_whitespace().collect();
   let hex = |t: &str| -> Option<Vec<u8>> {
     let inner = t.strip_prefix('<')?.strip_suffix('>')?;
@@ -272,7 +274,7 @@ pub(crate) fn parse_tounicode(
         let src = hex(t)?;
         let dst = hex(tokens.get(i + 1)?)?;
         if src.len() != 1 {
-          return None; // 単純フォント前提 (1バイトコード)
+          return None; // assumes a simple font (1-byte codes)
         }
         map.insert(src[0], utf16(&dst)?);
         i += 1;
@@ -285,7 +287,7 @@ pub(crate) fn parse_tounicode(
         }
         let third = tokens.get(i + 2)?;
         if third.starts_with('[') {
-          // [<..> <..> ...] 形式。トークンが割れている場合に備え結合する
+          // [<..> <..> ...] form. Join tokens in case they were split
           let mut j = i + 2;
           let mut joined = String::new();
           loop {

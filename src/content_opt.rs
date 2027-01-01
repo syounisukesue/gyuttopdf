@@ -1,6 +1,6 @@
 use crate::*;
 
-// ---------- 描画コマンドの短縮 ----------
+// ---------- Drawing command shortening ----------
 
 pub(crate) fn optimize_content_streams(
   doc: &mut Document,
@@ -19,7 +19,7 @@ pub(crate) fn optimize_content_streams(
       continue;
     };
     if ops.iter().any(|op| op.operator == "BI") {
-      continue; // インライン画像は書き直さない
+      continue; // do not rewrite inline images
     }
     let Some((original_len, original_plain)) = doc
       .objects
@@ -44,13 +44,13 @@ pub(crate) fn optimize_content_streams(
     let Some(reparsed) = Content::decode_strict(&encoded).ok().map(|c| c.operations) else {
       stats
         .notes
-        .push("描画コマンドの検証に失敗したストリームを残した".into());
+        .push(crate::msg!("content.verify_failed_kept"));
       continue;
     };
     if !operations_equivalent(&ops, &reparsed) {
       stats
         .notes
-        .push("描画コマンドの検証に失敗したストリームを残した".into());
+        .push(crate::msg!("content.verify_failed_kept"));
       continue;
     }
     let new_len = flate(&encoded).len();
@@ -192,7 +192,8 @@ pub(crate) fn optimize_operations(
           }
           st.last_gs = Some(name.to_vec());
         }
-        // gs はフォントや色空間・透明度をまとめて変えうるため色/フォント追跡は安全側でリセット
+        // gs can change the font, color space, and transparency together, so
+        // reset color/font tracking to be safe
         st.font = None;
         st.fill.last_val = None;
         st.stroke.last_val = None;
@@ -426,8 +427,10 @@ pub(crate) fn match_rectangle(ops: &[Operation]) -> Option<Operation> {
   ))
 }
 
-/// 実数を小数4桁に丸める。絶対値 0.01 未満の非ゼロ値は cm / Tm が 0 に潰れないよう
-/// 有効4桁で丸め、回転誤差などの極小値 (1e-12 未満) や非有限値は 0 に落とす。
+/// Round a real number to 4 decimal places. Nonzero values below 0.01 in absolute
+/// value are rounded to
+/// 4 significant digits so cm / Tm do not collapse to 0, and tiny values (absolute
+/// value below 1e-12, such as rotation error) and non-finite values fall to 0.
 pub(crate) fn round_f64(v: f64) -> f64 {
   if !v.is_finite() || v == 0.0 || v.abs() < 1e-12 {
     0.0

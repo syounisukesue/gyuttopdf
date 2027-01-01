@@ -1,5 +1,6 @@
-// --analyze: 書き換えずに構造を読み、容量内訳と推奨手段を出す。
-// --json 指定時は同じ項目を機械可読なJSONで標準出力へ出す。
+// --analyze: read the structure without rewriting it and report the size
+// breakdown and recommended approach. With --json, print the same items as
+// machine-readable JSON to standard output.
 use crate::analyze_metrics::collect_detailed_metrics;
 use crate::analyze_print::{
   AnalyzeReport, GhostscriptStatus, ResourcePruning, StreamBreakdown, VerificationBaseline,
@@ -308,27 +309,33 @@ fn stream_total(p: &Profile) -> usize {
   p.font_bytes + p.image_bytes + p.content_bytes + p.form_bytes + p.metadata_bytes + p.other_bytes
 }
 
-fn predict_from_profile(p: &Profile) -> (PredictedBest, &'static str) {
+// The second element is the Japanese basis stored in JSON; the third is the
+// message id for the human-readable display in the current language.
+fn predict_from_profile(p: &Profile) -> (PredictedBest, &'static str, &'static str) {
   let nonstream = pct(p.total.saturating_sub(stream_total(p)), p.total);
   if p.type1_fonts >= 5 || pct(p.form_bytes, p.total) >= 10.0 {
     (
       PredictedBest::GsThenStrong,
       "Type1フォントやFormが多い形ではgs再蒸留の作り直しが効きやすい",
+      "analyze.basis_type1_form",
     )
   } else if pct(p.font_bytes, p.total) >= 60.0 && p.hinting_fonts > 0 {
     (
       PredictedBest::GsThenStrong,
       "フォント支配でヒンティングがある形ではgs→strongが最小になりやすい",
+      "analyze.basis_font_hinting",
     )
   } else if nonstream >= 40.0 {
     (
       PredictedBest::StrongThenGs,
       "辞書等の非ストリーム分が多い形ではstrong→gsが最小になりやすい",
+      "analyze.basis_nonstream",
     )
   } else {
     (
       PredictedBest::Strong,
       "実測ではstrong単体が最小の文書が多かった",
+      "analyze.basis_strong",
     )
   }
 }
@@ -348,42 +355,83 @@ fn build_report(
 ) -> AnalyzeReport {
   let p = collect(doc, total);
   let detailed = collect_detailed_metrics(doc);
+  // constraints / reasons keep their Japanese values for JSON, which must
+  // not change with the display language; the *_display counterparts carry
+  // the same content through the message catalog for human output.
   let mut constraints = Vec::new();
+  let mut constraints_display = Vec::new();
   let mut constraint_codes = Vec::new();
-  for (flag, label, code) in [
-    (p.has_signature, "署名あり", "signature"),
-    (p.has_acroform, "AcroFormあり", "acroform"),
-    (p.has_structure, "構造ツリーあり", "structure_tree"),
-    (p.has_javascript, "JavaScriptあり", "javascript"),
-    (p.has_attachments, "添付あり", "attachments"),
-    (p.has_piece_info, "PieceInfoあり", "piece_info"),
-    (p.has_layers, "レイヤーあり", "layers"),
-    (p.transparency_groups > 0, "透明度グループあり", "transparency_groups"),
-    (encrypted, "暗号化あり", "encrypted"),
+  for (flag, label, code, display_id) in [
+    (p.has_signature, "署名あり", "signature", "analyze.constraint_signature"),
+    (p.has_acroform, "AcroFormあり", "acroform", "analyze.constraint_acroform"),
+    (
+      p.has_structure,
+      "構造ツリーあり",
+      "structure_tree",
+      "analyze.constraint_structure_tree",
+    ),
+    (
+      p.has_javascript,
+      "JavaScriptあり",
+      "javascript",
+      "analyze.constraint_javascript",
+    ),
+    (
+      p.has_attachments,
+      "添付あり",
+      "attachments",
+      "analyze.constraint_attachments",
+    ),
+    (
+      p.has_piece_info,
+      "PieceInfoあり",
+      "piece_info",
+      "analyze.constraint_piece_info",
+    ),
+    (p.has_layers, "レイヤーあり", "layers", "analyze.constraint_layers"),
+    (
+      p.transparency_groups > 0,
+      "透明度グループあり",
+      "transparency_groups",
+      "analyze.constraint_transparency_groups",
+    ),
+    (encrypted, "暗号化あり", "encrypted", "analyze.constraint_encrypted"),
   ] {
     if flag {
       constraints.push(label.to_string());
+      constraints_display.push(crate::msg!(display_id));
       constraint_codes.push(code.to_string());
     }
   }
   if p.annots > 0 {
     constraints.push(format!("注釈{}件", p.annots));
+    constraints_display.push(crate::msg!("analyze.constraint_annotations", p.annots));
     constraint_codes.push("annotations".into());
   }
   if !claims.is_empty() {
     constraints.push(format!("適合宣言あり ({})", claims.join("/")));
+    constraints_display.push(crate::msg!(
+      "analyze.constraint_claims",
+      claims.join("/")
+    ));
     constraint_codes.push("conformance_claims".into());
   }
-  let mut reasons = Vec::new();
+  let mut reasons: Vec<String> = Vec::new();
+  let mut reasons_display: Vec<String> = Vec::new();
   let mut preset = "standard";
   if p.has_signature {
     reasons
       .push("署名付きのため、圧縮すると署名が無効になる。処理しないか --force を明示する。".into());
+    reasons_display.push(crate::msg!("analyze.reason_signed"));
   } else {
     if pct(p.font_bytes, p.total) >= 30.0 {
       reasons.push(format!(
         "フォントが{:.0}%を占めるため、サブセット化が最も効く",
         pct(p.font_bytes, p.total)
+      ));
+      reasons_display.push(crate::msg!(
+        "analyze.reason_fonts_dominant",
+        format!("{:.0}", pct(p.font_bytes, p.total))
       ));
     }
     if p.has_structure && p.structure_objects >= 100 {
@@ -391,19 +439,37 @@ fn build_report(
         "構造ツリー要素が{}件ある。読み上げが不要なら strong で落とすと効く場合がある",
         p.structure_objects
       ));
+      reasons_display.push(crate::msg!(
+        "analyze.reason_structure",
+        p.structure_objects
+      ));
     }
     if pct(p.image_bytes, p.total) >= 30.0 {
       match median(&p.image_dpis) {
-        Some(dpi) if dpi > 200.0 => reasons.push(format!(
-          "画像が{:.0}%で実効解像度の中央値が{:.0}dpiあるため、縮小と再エンコードが効く",
-          pct(p.image_bytes, p.total),
-          dpi
-        )),
-        Some(dpi) => reasons.push(format!(
-          "画像が{:.0}%だが実効解像度の中央値は{:.0}dpiで、再圧縮の余地は小さい",
-          pct(p.image_bytes, p.total),
-          dpi
-        )),
+        Some(dpi) if dpi > 200.0 => {
+          reasons.push(format!(
+            "画像が{:.0}%で実効解像度の中央値が{:.0}dpiあるため、縮小と再エンコードが効く",
+            pct(p.image_bytes, p.total),
+            dpi
+          ));
+          reasons_display.push(crate::msg!(
+            "analyze.reason_images_high_dpi",
+            format!("{:.0}", pct(p.image_bytes, p.total)),
+            format!("{dpi:.0}")
+          ));
+        }
+        Some(dpi) => {
+          reasons.push(format!(
+            "画像が{:.0}%だが実効解像度の中央値は{:.0}dpiで、再圧縮の余地は小さい",
+            pct(p.image_bytes, p.total),
+            dpi
+          ));
+          reasons_display.push(crate::msg!(
+            "analyze.reason_images_low_dpi",
+            format!("{:.0}", pct(p.image_bytes, p.total)),
+            format!("{dpi:.0}")
+          ));
+        }
         None => {}
       }
     }
@@ -413,21 +479,32 @@ fn build_report(
         p.type1_fonts,
         pct(p.form_bytes, p.total)
       ));
+      reasons_display.push(crate::msg!(
+        "analyze.reason_type1_form",
+        p.type1_fonts,
+        format!("{:.0}", pct(p.form_bytes, p.total))
+      ));
     }
     if !claims.is_empty() {
       preset = "archive";
       reasons.push("サブセット適合宣言があるため、archive で宣言とメタデータを保つ".into());
+      reasons_display.push(crate::msg!("analyze.reason_claims_archive"));
     }
     if p.hinting_fonts > 0 && pct(p.font_bytes, p.total) >= 20.0 {
       reasons.push(format!(
         "ヒンティングありフォントが{}件ある。--strip-hinting や strong でさらに縮む場合がある",
         p.hinting_fonts
       ));
+      reasons_display.push(crate::msg!("analyze.reason_hinting", p.hinting_fonts));
     }
     if pct(p.duplicate_bytes, p.total) >= 5.0 {
       reasons.push(format!(
         "重複ストリームが約{:.0}%あり、同一オブジェクト統合が効く",
         pct(p.duplicate_bytes, p.total)
+      ));
+      reasons_display.push(crate::msg!(
+        "analyze.reason_duplicates",
+        format!("{:.0}", pct(p.duplicate_bytes, p.total))
       ));
     }
     if pct(p.uncompressed_bytes, p.total) >= 5.0 {
@@ -435,12 +512,17 @@ fn build_report(
         "無圧縮ストリームが約{:.0}%あり、再圧縮が効く",
         pct(p.uncompressed_bytes, p.total)
       ));
+      reasons_display.push(crate::msg!(
+        "analyze.reason_uncompressed",
+        format!("{:.0}", pct(p.uncompressed_bytes, p.total))
+      ));
     }
     if reasons.is_empty() {
       reasons.push("支配的な容量要因が見当たらず、既に最適化されている可能性がある".into());
+      reasons_display.push(crate::msg!("analyze.reason_no_dominant"));
     }
   }
-  let (predicted, basis) = predict_from_profile(&p);
+  let (predicted, basis, basis_id) = predict_from_profile(&p);
   let nonstream = p.total.saturating_sub(stream_total(&p));
   let (gs_available, gs_path, gs_source) = ghostscript_status();
   let (eligible_pages, skip_reasons) = crate::prune_resources::assess_resource_pruning(doc);
@@ -520,6 +602,9 @@ fn build_report(
     predicted_smallest: predicted.label().into(),
     predicted_basis: basis.into(),
     reasons,
+    constraints_display,
+    predicted_basis_display: crate::msg!(basis_id),
+    reasons_display,
   }
 }
 

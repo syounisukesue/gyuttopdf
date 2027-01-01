@@ -1,64 +1,7 @@
 use crate::*;
 
-const USAGE: &str = "\
-使い方: gyuttopdf [オプション] 入力.pdf [-o 出力.pdf]
 
-プリセット (--preset NAME。個別オプションが優先する):
-  standard  既定。q80 / dpi150。構造・ヒンティング・色・注釈は保つ
-  strong    q65 / dpi110。構造ツリーとヒンティングも落とす
-  print     q92 / dpi300。CMYK化する
-  web       q75 / dpi120。線形化し、JavaScriptと添付を落とす
-  archive   q90 / dpi300。PDF/A-2b寄りに整形し、メタデータを保つ
-  redistill gsの再蒸留に寄せる。strong + 注釈焼き込み + JavaScript・添付除去 + 透明度グループも畳む
 
-オプション:
-  -o, --output FILE   出力先 (既定: 入力名.gyutto.pdf)
-      --quality N     JPEG品質 1-100
-      --dpi N         画像の目標解像度。表示サイズから縮小する (0で縮小なし)
-      --no-fonts      フォントのサブセット化をしない
-      --subset-form-fonts
-                      記入フォーム用フォントもサブセット化する (後入力で文字が欠ける場合がある)
-      --no-images     画像の再エンコードをしない
-      --no-content    描画コマンドの短縮をしない
-      --keep-metadata /Metadata を残す
-      --strip-structure / --keep-structure
-                      構造ツリーを落とす / 保つ (落とすと読み上げ情報が消える)
-      --strip-hinting / --keep-hinting
-                      ヒンティングを落とす / 保つ (小さい文字が細くなる場合がある)
-      --gray | --rgb | --cmyk | --mono
-                      色変換。画像と描画色が対象 (--monoは1bit白黒2値化。シェーディングは対象外)
-      --mono-threshold V
-                      --mono の白黒閾値 0.0-1.0 (既定: 0.5)
-      --mono-dither   --mono の画像2値化に Floyd-Steinberg ディザを使う (既定: 無効)
-      --strip-annotations  注釈とフォームを落とす
-      --strip-javascript   JavaScriptと危険なアクションを落とす
-      --strip-attachments  添付ファイルを落とす
-      --flatten       フォームと注釈の外観をページへ焼き込む
-      --linearize     線形化する (Fast Web View。少し大きくなる)
-      --pdfa          PDF/A-2b寄りに整形する (適合の保証はない)
-      --subset S      サブセット指定 pdfa-2b|pdfx-4|pdfua-1 (適合の保証はない)
-      --target T      対象ビューアー any|acrobat|sumatra|pdfjs|pdfium
-      --brotli        BrotliDecodeで圧縮する (PDF 2.0拡張。読めるビューアーが限られる)
-      --inline-forms / --no-inline-forms
-                      1回だけ使われるForm XObjectを展開する / しない
-      --aggressive    透明度グループも畳む (半透明の重なり合成が変わる場合がある)
-      --via-gs        インストール済みGhostscriptで再蒸留する (構造や注釈は失われる)
-      --analyze       圧縮せずに容量内訳と推奨手段だけ出す
-      --json          --analyze の結果をJSON形式で出力する
-      --best          解析で候補を絞って並列試行し最小を採用する (--best=all で5候補すべて)
-      --chain C       組み合わせ圧縮 gs,strong / strong,gs (段は standard|strong|redistill|gs)
-      --gs-path PATH  Ghostscriptの実行ファイル (既定: 環境変数GYUTTOPDF_GS、次にPATH上のgs/gswin64c)
-      --sampling S    JPEGの色差サンプリング 444|422|420 (既定: 420)
-      --compat V      PDF版 1.4|1.5|1.6|1.7|2.0 (1.4ではオブジェクトストリームなし)
-      --strict        警告になる変換がある場合はエラーで止める
-      --allow-larger  出力が入力より大きくてもそのまま書く
-      --password PW   暗号化PDFを開くパスワード (復号して出力するため暗号化と権限制限は外れる)
-      --password-env NAME
-                      環境変数 NAME からパスワードを読む (--password と同時指定できない)
-      --force         署名付きPDFでも処理する (署名は無効になる)
-  -V, --version       バージョンを表示
-  -h, --help          この説明
-";
 
 fn apply_preset(o: &mut Opts, name: &str) -> Result<(), String> {
   o.preset = name.to_string();
@@ -100,7 +43,7 @@ fn apply_preset(o: &mut Opts, name: &str) -> Result<(), String> {
       o.pdfa = true;
       o.keep_metadata = true;
     }
-    _ => return Err("--preset は standard|strong|print|web|archive|redistill".into()),
+    _ => return Err(crate::msg!("cli.preset_invalid")),
   }
   Ok(())
 }
@@ -147,6 +90,7 @@ pub(crate) fn default_opts() -> Opts {
     password: None,
     password_env: None,
     force: false,
+    lang: None,
   }
 }
 
@@ -155,12 +99,68 @@ pub(crate) fn parse_args() -> Result<Opts, String> {
 }
 
 pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
+  let env_lang = std::env::var("GYUTTOPDF_LANG").ok();
+  parse_from_with_env(argv, env_lang.as_deref())
+}
+
+// Decide the display language before anything else so that help and errors
+// use it. Priority is --lang, then GYUTTOPDF_LANG, then English; the system
+// locale is never consulted. An invalid value is an English error because no
+// language has been adopted yet.
+fn resolve_lang(
+  argv: &[String],
+  env_lang: Option<&str>,
+) -> Result<crate::i18n::Lang, String> {
+  let mut chosen: Option<String> = None;
+  let mut i = 0;
+  while i < argv.len() {
+    match argv[i].as_str() {
+      "--lang" => {
+        let v = argv.get(i + 1).ok_or("--lang requires an argument")?;
+        if crate::i18n::parse_lang(v).is_none() {
+          return Err(format!("--lang must be en or ja: {v}"));
+        }
+        chosen = Some(v.clone());
+        i += 1;
+      }
+      s if s.starts_with("--lang=") => {
+        let v = &s["--lang=".len()..];
+        if crate::i18n::parse_lang(v).is_none() {
+          return Err(format!("--lang must be en or ja: {v}"));
+        }
+        chosen = Some(v.to_string());
+      }
+      // Skip the value of an option that takes an argument so a value that
+      // happens to look like --lang is not mistaken for the option.
+      "-o" | "--output" | "--quality" | "--dpi" | "--preset" | "--sampling" | "--compat"
+      | "--mono-threshold" | "--target" | "--subset" | "--chain" | "--gs-path"
+      | "--password" | "--password-env" => {
+        i += 1;
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  if let Some(v) = chosen {
+    return Ok(crate::i18n::parse_lang(&v).expect("validated above"));
+  }
+  if let Some(v) = env_lang {
+    return crate::i18n::parse_lang(v)
+      .ok_or_else(|| format!("GYUTTOPDF_LANG must be en or ja: {v}"));
+  }
+  Ok(crate::i18n::Lang::En)
+}
+
+fn parse_from_with_env(argv: Vec<String>, env_lang: Option<&str>) -> Result<Opts, String> {
+  let lang = resolve_lang(&argv, env_lang)?;
+  crate::i18n::set_lang(lang);
   let mut o = default_opts();
-  // プリセットを先に当て、個別オプションで上書きできるようにする
+  o.lang = Some(crate::i18n::lang_code().to_string());
+  // Apply the preset first so individual options can override it.
   let mut i = 0;
   while i < argv.len() {
     if argv[i] == "--preset" {
-      apply_preset(&mut o, argv.get(i + 1).ok_or("--preset の引数がない")?)?;
+      apply_preset(&mut o, argv.get(i + 1).ok_or_else(|| crate::msg!("cli.missing_arg", "--preset"))?)?;
       i += 1;
     }
     i += 1;
@@ -171,7 +171,7 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
   while let Some(a) = args.next() {
     match a.as_str() {
       "-h" | "--help" => {
-        print!("{USAGE}");
+        print!("{}", crate::msg!("cli.usage"));
         std::process::exit(0);
       }
       "-V" | "--version" => {
@@ -179,26 +179,26 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
         std::process::exit(0);
       }
       "-o" | "--output" => {
-        o.output = Some(PathBuf::from(args.next().ok_or("-o の引数がない")?));
+        o.output = Some(PathBuf::from(args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "-o"))?));
       }
       "--quality" => {
         seen.push("quality");
         o.quality = args
           .next()
-          .ok_or("--quality の引数がない")?
+          .ok_or_else(|| crate::msg!("cli.missing_arg", "--quality"))?
           .parse()
-          .map_err(|_| "--quality は1-100の整数")?;
+          .map_err(|_| crate::msg!("cli.quality_invalid"))?;
         if !(1..=100).contains(&o.quality) {
-          return Err("--quality は1-100の整数".into());
+          return Err(crate::msg!("cli.quality_invalid"));
         }
       }
       "--dpi" => {
         seen.push("dpi");
         o.dpi = args
           .next()
-          .ok_or("--dpi の引数がない")?
+          .ok_or_else(|| crate::msg!("cli.missing_arg", "--dpi"))?
           .parse()
-          .map_err(|_| "--dpi は数値")?;
+          .map_err(|_| crate::msg!("cli.dpi_number"))?;
       }
       "--preset" => {
         seen.push("preset");
@@ -209,13 +209,13 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
           Some("444") => Sampling::S444,
           Some("422") => Sampling::S422,
           Some("420") => Sampling::S420,
-          _ => return Err("--sampling は 444|422|420".into()),
+          _ => return Err(crate::msg!("cli.sampling_invalid")),
         };
       }
       "--compat" => {
-        let v = args.next().ok_or("--compat の引数がない")?;
+        let v = args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "--compat"))?;
         if !matches!(v.as_str(), "1.4" | "1.5" | "1.6" | "1.7" | "2.0") {
-          return Err("--compat は 1.4|1.5|1.6|1.7|2.0".into());
+          return Err(crate::msg!("cli.compat_invalid"));
         }
         o.compat = Some(v);
       }
@@ -260,9 +260,9 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
         seen.push("mono-threshold");
         o.mono_threshold = args
           .next()
-          .ok_or("--mono-threshold の引数がない")?
+          .ok_or_else(|| crate::msg!("cli.missing_arg", "--mono-threshold"))?
           .parse()
-          .map_err(|_| "--mono-threshold は 0.0〜1.0 の数値")?;
+          .map_err(|_| crate::msg!("cli.mono_threshold_invalid"))?;
       }
       "--mono-dither" => {
         seen.push("mono-dither");
@@ -309,7 +309,7 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
           Some("sumatra") => Target::Sumatra,
           Some("pdfjs") => Target::PdfJs,
           Some("pdfium") => Target::Pdfium,
-          _ => return Err("--target は any|acrobat|sumatra|pdfjs|pdfium".into()),
+          _ => return Err(crate::msg!("cli.target_invalid")),
         };
       }
       "--subset" => {
@@ -317,7 +317,7 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
           Some("pdfa-2b") => Subset::PdfA2b,
           Some("pdfx-4") => Subset::PdfX4,
           Some("pdfua-1") => Subset::PdfUa1,
-          _ => return Err("--subset は pdfa-2b|pdfx-4|pdfua-1".into()),
+          _ => return Err(crate::msg!("cli.subset_invalid")),
         });
       }
       "--pdfa" => {
@@ -338,30 +338,121 @@ pub(crate) fn parse_from(argv: Vec<String>) -> Result<Opts, String> {
         o.best_all = true;
       }
       "--chain" => {
-        o.chain = Some(args.next().ok_or("--chain の引数がない")?);
+        o.chain = Some(args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "--chain"))?);
       }
       "--gs-path" => {
-        o.gs_path = Some(PathBuf::from(args.next().ok_or("--gs-path の引数がない")?));
+        o.gs_path = Some(PathBuf::from(args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "--gs-path"))?));
       }
       "--strict" => o.strict = true,
       "--allow-larger" => o.allow_larger = true,
       "--password" => {
         seen.push("password");
-        o.password = Some(args.next().ok_or("--password の引数がない")?);
+        o.password = Some(args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "--password"))?);
       }
       "--password-env" => {
         seen.push("password-env");
-        o.password_env = Some(args.next().ok_or("--password-env の引数がない")?);
+        o.password_env = Some(args.next().ok_or_else(|| crate::msg!("cli.missing_arg", "--password-env"))?);
       }
       "--force" => o.force = true,
-      s if s.starts_with('-') && s != "-" => return Err(format!("不明なオプション: {s}")),
+      // Already resolved in the pre-scan; just consume the value.
+      "--lang" => {
+        args.next();
+      }
+      s if s.starts_with("--lang=") => {}
+      s if s.starts_with('-') && s != "-" => {
+        return Err(crate::msg!("cli.unknown_option", s))
+      }
       s => positional.push(s.to_string()),
     }
   }
   crate::cli_validate::validate(&mut o, &seen)?;
   if positional.len() != 1 {
-    return Err(format!("入力PDFを1つ指定する\n{USAGE}"));
+    return Err(format!("{}\n{}", crate::msg!("cli.input_required"), crate::msg!("cli.usage")));
   }
   o.input = PathBuf::from(&positional[0]);
   Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn parse(argv: &[&str], env_lang: Option<&str>) -> Result<Opts, String> {
+    parse_from_with_env(argv.iter().map(|s| s.to_string()).collect(), env_lang)
+  }
+
+  #[test]
+  fn lang_defaults_to_english_and_env_is_next() {
+    assert_eq!(parse(&["in.pdf"], None).unwrap().lang.as_deref(), Some("en"));
+    assert_eq!(
+      parse(&["in.pdf"], Some("ja")).unwrap().lang.as_deref(),
+      Some("ja")
+    );
+    assert_eq!(
+      parse(&["in.pdf"], Some("en-US")).unwrap().lang.as_deref(),
+      Some("en")
+    );
+  }
+
+  #[test]
+  fn lang_option_wins_over_env() {
+    assert_eq!(
+      parse(&["--lang", "en", "in.pdf"], Some("ja"))
+        .unwrap()
+        .lang
+        .as_deref(),
+      Some("en")
+    );
+    assert_eq!(
+      parse(&["--lang=ja-JP", "in.pdf"], Some("en"))
+        .unwrap()
+        .lang
+        .as_deref(),
+      Some("ja")
+    );
+    assert_eq!(
+      parse(&["--lang", "en-US", "in.pdf"], None)
+        .unwrap()
+        .lang
+        .as_deref(),
+      Some("en")
+    );
+  }
+
+  #[test]
+  fn lang_invalid_value_is_an_english_error() {
+    assert_eq!(
+      parse(&["--lang", "fr", "in.pdf"], None).unwrap_err(),
+      "--lang must be en or ja: fr"
+    );
+    assert_eq!(
+      parse(&["--lang=fr", "in.pdf"], None).unwrap_err(),
+      "--lang must be en or ja: fr"
+    );
+    assert_eq!(
+      parse(&["in.pdf"], Some("fr")).unwrap_err(),
+      "GYUTTOPDF_LANG must be en or ja: fr"
+    );
+    assert_eq!(
+      parse(&["in.pdf", "--lang"], None).unwrap_err(),
+      "--lang requires an argument"
+    );
+  }
+
+  #[test]
+  fn lang_switches_error_language() {
+    // The current language is process-global and tests run in parallel, so
+    // another test may flip it mid-parse; retry until this parse wins.
+    let error_contains = |argv: &[&str], needle: &str| {
+      (0..50).any(|_| parse(argv, None).unwrap_err().contains(needle))
+    };
+    assert!(error_contains(
+      &["--lang", "ja", "--bogus", "in.pdf"],
+      "不明なオプション"
+    ));
+    assert!(error_contains(
+      &["--lang", "en", "--bogus", "in.pdf"],
+      "unknown option"
+    ));
+  }
 }

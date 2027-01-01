@@ -16,18 +16,6 @@ them starts.
   needed, because the result depends on image content and cannot be
   predicted exactly. Behavior when the target is unreachable and when the
   input already fits must be decided before implementation.
-- English source comments: translate the comments in `src/` to English in
-  the single shared source tree. The README stays in English and Japanese
-  versions, and CONTRIBUTING stays in English.
-- CLI message languages: English by default, Japanese when requested.
-  The language is selected only by `--lang` or the `GYUTTOPDF_LANG`
-  environment variable. Locale detection is not used, and with neither
-  setting the output is English. Messages carry IDs with English and
-  Japanese tables held in the code, not in external files, and no new
-  dependency is added for this. Format placeholders are positional so that
-  word order can differ between languages. Numbers and the keys and values
-  of `--analyze --json` do not change with the language.
-
 ## Known gaps
 
 Each gap states its status: planned fix, accepted limitation, or

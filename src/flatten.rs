@@ -1,8 +1,8 @@
 use crate::*;
 
-// フォームと注釈の外観ストリーム焼き込み (--flatten)。
-// 外観が無い等により焼き込めなかった Widget が残る場合は AcroForm を保持し、
-// 入力欄の値がフォームから切り離されて失われるのを防ぐ。
+// Baking form and annotation appearance streams into the page (--flatten).
+// When a Widget that could not be baked (no appearance, and so on) remains,
+// the AcroForm is kept so field values are not detached from the form and lost.
 
 type Affine = [f64; 6];
 
@@ -350,19 +350,19 @@ pub(crate) fn flatten_forms(doc: &mut Document, stats: &mut Stats) -> usize {
     }
   }
   if no_appearance > 0 {
-    stats.notes.push(format!(
-      "外観ストリームがない注釈{no_appearance}件は焼き込まず残した"
-    ));
+    stats
+      .notes
+      .push(crate::msg!("flatten.no_appearance_kept", no_appearance));
   }
   if rotated > 0 {
     stats
       .notes
-      .push(format!("回転した注釈{rotated}件は焼き込まず残した"));
+      .push(crate::msg!("flatten.rotated_kept", rotated));
   }
   if hidden > 0 {
     stats
       .notes
-      .push(format!("非表示の注釈{hidden}件は焼き込まず残した"));
+      .push(crate::msg!("flatten.hidden_kept", hidden));
   }
   let had_acroform = doc.catalog().is_ok_and(|c| c.has(b"AcroForm"));
   let remaining_widgets = count_remaining_widgets(doc, &pages);
@@ -370,9 +370,9 @@ pub(crate) fn flatten_forms(doc: &mut Document, stats: &mut Stats) -> usize {
     catalog_remove(doc, b"AcroForm");
   } else if had_acroform {
     prune_baked_acroform_fields(doc, &all_done);
-    stats.notes.push(format!(
-      "焼き込めなかった入力欄{remaining_widgets}件のため AcroForm を保持した"
-    ));
+    stats
+      .notes
+      .push(crate::msg!("flatten.acroform_kept", remaining_widgets));
   }
   flattened
 }
@@ -400,7 +400,7 @@ mod tests {
       let w2 = doc.add_object(dictionary! {
         "Subtype" => "Widget",
         "FT" => "Tx",
-        "V" => Object::string_literal("残す値"),
+        "V" => Object::string_literal("kept value"),
         "Rect" => vec![50.into(), 650.into(), 150.into(), 670.into()],
       });
       annots.push(Object::Reference(w2));
@@ -445,7 +445,7 @@ mod tests {
         .unwrap()
         .content,
     );
-    // 25 / 100_000 = 0.00025 が 0 に潰れない
+    // 25 / 100_000 = 0.00025 must not collapse to 0.
     assert_eq!(code, "q 0.00025 0 0 1 50 700 cm /GyuttoFlat1 Do Q\n");
     assert!(doc.catalog().unwrap().get(b"AcroForm").is_err());
   }
@@ -471,7 +471,7 @@ mod tests {
       stats
         .notes
         .iter()
-        .any(|n| n.contains("AcroForm を保持した"))
+        .any(|n| n.contains("kept the AcroForm"))
     );
   }
 }

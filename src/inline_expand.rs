@@ -1,6 +1,7 @@
 use crate::*;
 
-// 単一参照 Form XObject の展開本体 (資源リネーム・透明度合成・MCID 判定)。
+// Expansion body for single-reference Form XObjects (resource renaming,
+// transparency compositing, MCID checks).
 
 fn resource_operands(op: &Operation) -> Vec<(&'static [u8], usize)> {
   match op.operator.as_str() {
@@ -25,8 +26,9 @@ fn number(x: f64) -> Object {
   }
 }
 
-/// MCID を含む marked content は Form の StructParents 経由で ParentTree に紐付くため、
-/// ページ側へ展開すると対応が壊れる。インライン辞書と Properties 参照の両方を調べる。
+/// Marked content containing an MCID is tied to the ParentTree through the Form's StructParents, so
+/// expanding it into the page would break the correspondence. Check both inline
+/// dictionaries and Properties references.
 fn form_ops_have_mcid(
   doc: &Document,
   ops: &[Operation],
@@ -49,7 +51,7 @@ fn form_ops_have_mcid(
   })
 }
 
-/// Form 1件の展開内容を作る。資源の追加分は additions へ入れる。
+/// Build the expansion content for one Form. Resource additions go into additions.
 pub(crate) fn build_expansion(
   doc: &Document,
   form_id: ObjectId,
@@ -77,8 +79,9 @@ pub(crate) fn build_expansion(
     if !aggressive && (flag(b"I") || flag(b"K")) {
       return Err(true);
     }
-    // グループをページへ直接畳むと、半透明要素の重なり合成が変わる。
-    // aggressive では描画差を受け入れて畳む (gs の再蒸留に寄せる)
+    // Folding a group directly into the page changes how overlapping translucent
+    // elements composite.
+    // With aggressive, accept the rendering difference and fold anyway (closer to gs redistilling)
     if !aggressive && !caller_is_group {
       return Err(false);
     }
@@ -97,7 +100,7 @@ pub(crate) fn build_expansion(
   {
     return Err(false);
   }
-  // 使われている資源名だけを、一意な名前で呼び出し側へ移す
+  // Move only the resource names actually used to the caller under unique names
   let mut rename: HashMap<(&'static [u8], Vec<u8>), Vec<u8>> = HashMap::new();
   if let Some(res) = &form_resources {
     for op in &ops {
@@ -109,8 +112,9 @@ pub(crate) fn build_expansion(
           .and_then(dict_of)
           .and_then(|d| d.get(name).ok())
         else {
-          // cs の Device 系や scn の数値など、資源でない名前はそのまま。
-          // それ以外の演算子で資源が引けない場合は安全側に見送る。
+          // Names that are not resources, such as Device spaces in cs or numbers
+          // in scn, stay as-is.
+          // For other operators, if the resource cannot be found, skip expansion to be safe.
           if matches!(
             op.operator.as_str(),
             "cs" | "CS" | "scn" | "SCN" | "BDC" | "DP"
@@ -161,7 +165,7 @@ pub(crate) fn build_expansion(
         op.operands[idx] = Object::Name(new.clone());
       }
     }
-    // BDC / DP のインライン辞書内の名前も付け替える
+    // Also rename names inside BDC / DP inline dictionaries
     if matches!(op.operator.as_str(), "BDC" | "DP")
       && let Some(Object::Dictionary(d)) = op.operands.get_mut(1)
     {
@@ -179,7 +183,7 @@ pub(crate) fn build_expansion(
   Ok(out)
 }
 
-/// ExtGState を検査し、透明度グループの合成アルファを内部の ca/CA へ
+/// Inspect the ExtGState and fold the transparency group's compositing alpha into the inner ca/CA.
 fn adjust_gs(doc: &Document, entry: &Object, alpha: (f64, f64)) -> Option<Object> {
   let gs = deref(doc, entry).and_then(|(_, o)| dict_of(o))?;
   let bm_ok = get_name(doc, gs, b"BM").is_none_or(|n| n == b"Normal");

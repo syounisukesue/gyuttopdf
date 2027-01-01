@@ -1,9 +1,10 @@
 use crate::*;
 
-// 画像の安くて安全な圧縮:
-// 1. SMask の自明ケース (全不透明の除去、8bit 2値マスクの 1bit 化)
-// 2. JPEG の不要セグメント除去 (Adobe APP14 と JFIF APP0 は保持)
-// 3. 非写真画像のグレースケール判定・Indexed 化 (1/4/8bit) と PNG predictor 候補比較
+// Cheap, safe image compression:
+// 1. Trivial SMask cases (drop fully opaque masks, make 8-bit binary masks 1-bit)
+// 2. Remove unneeded JPEG segments (keep Adobe APP14 and JFIF APP0)
+// 3. Grayscale detection and Indexed conversion (1/4/8-bit) for non-photo
+//    images, and PNG predictor candidate comparison
 
 pub(crate) struct EncodedLossless {
   pub(crate) data: Vec<u8>,
@@ -12,8 +13,9 @@ pub(crate) struct EncodedLossless {
   pub(crate) decode_parms: Option<Dictionary>,
 }
 
-/// SMask の自明ケースを最適化する。
-/// 全不透明な SMask は画像から参照を外し、8bit 2値マスクは 1bit 化して小さくする。
+/// Optimize trivial SMask cases.
+/// Remove references to fully opaque SMasks from images, and shrink 8-bit binary
+/// masks by making them 1-bit.
 pub(crate) fn optimize_smasks(doc: &mut Document, stats: &mut Stats) {
   let image_ids: Vec<ObjectId> = doc
     .objects
@@ -60,12 +62,12 @@ pub(crate) fn optimize_smasks(doc: &mut Document, stats: &mut Stats) {
   if dropped > 0 {
     stats
       .notes
-      .push(format!("全不透明な SMask {dropped}件の参照を外した"));
+      .push(crate::msg!("image_opt.smask_dropped", dropped));
   }
   if binarized > 0 {
     stats
       .notes
-      .push(format!("2値 SMask {binarized}件を 1bit 化した"));
+      .push(crate::msg!("image_opt.smask_binarized", binarized));
   }
 }
 
@@ -126,8 +128,9 @@ fn binarize_smask(doc: &mut Document, smask_id: ObjectId) -> Option<i64> {
   Some(old_len as i64 - compressed.len() as i64)
 }
 
-/// JPEG から EXIF/XMP/ICC/コメント等の不要セグメントを除去する。
-/// Adobe APP14 (0xEE) は CMYK/YCCK 判定に必須のため必ず保持し、APP0 (JFIF) も保持する。
+/// Remove unneeded segments such as EXIF/XMP/ICC/comments from a JPEG.
+/// Adobe APP14 (0xEE) is essential for CMYK/YCCK detection and is always kept;
+/// APP0 (JFIF) is kept too.
 pub(crate) fn strip_jpeg_segments(data: &[u8]) -> Option<Vec<u8>> {
   if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
     return None;
@@ -149,7 +152,7 @@ pub(crate) fn strip_jpeg_segments(data: &[u8]) -> Option<Vec<u8>> {
     }
     let marker = data[m_idx];
     if marker == 0xda {
-      // SOS 以降は画像本体なのでそのまま末尾までコピー
+      // Everything from SOS onward is the image body, so copy it through to the end
       out.extend_from_slice(&data[i..]);
       break;
     }
@@ -229,7 +232,8 @@ fn flate_with_best_predictor(
     return (plain_flate, None);
   }
   let bpp = (colors * bpc).div_ceil(8).max(1);
-  // DecodeParms 辞書分の概算オーバーヘッド (約55B) を上回る削減時のみ predictor を採用
+  // Adopt a predictor only when the saving exceeds the estimated DecodeParms
+  // dictionary overhead (about 55 B)
   let mut best_data = plain_flate;
   let mut best_pred: Option<i64> = None;
   let mut best_cost = best_data.len();
@@ -249,7 +253,7 @@ fn flate_with_best_predictor(
       best_pred = Some(pred);
     }
   }
-  // Optimum (15): 各行で絶対値和が最小のフィルタを選ぶ
+  // Optimum (15): pick the filter with the smallest sum of absolute values per row
   let mut opt_buf = Vec::with_capacity((row_bytes + 1) * height as usize);
   let mut prev = vec![0u8; row_bytes];
   let mut cand = Vec::with_capacity(row_bytes + 1);
@@ -306,8 +310,9 @@ fn pack_indices(indices: &[u8], width: usize, height: usize, bpc: usize) -> Vec<
   out
 }
 
-/// 非写真画像 (Gray/RGB) について、グレー化・Indexed(1/4/8bit)・PNG predictor の
-/// 候補を実際に符号化し、実バイト数で最小の表現を返す。
+/// For non-photo images (Gray/RGB), actually encode the grayscale, Indexed
+/// (1/4/8-bit), and PNG predictor
+/// candidates and return the representation with the smallest actual byte count.
 pub(crate) fn encode_best_lossless(
   img: &image::DynamicImage,
   requested_channels: usize,
@@ -344,7 +349,7 @@ pub(crate) fn encode_best_lossless(
   };
   let mut best_cost = best.data.len() + if best.decode_parms.is_some() { 55 } else { 0 };
 
-  // 256色以下なら Indexed (1/4/8bit) を試行する
+  // Try Indexed (1/4/8-bit) when there are at most 256 colors
   let mut palette_map: HashMap<u32, u8> = HashMap::new();
   let mut palette_colors: Vec<[u8; 3]> = Vec::new();
   let mut indices: Vec<u8> = Vec::with_capacity((w * h) as usize);
@@ -412,8 +417,9 @@ pub(crate) fn encode_best_lossless(
   best
 }
 
-/// 画像を輝度閾値で 1bit 白黒 (DeviceGray) へ変換し、Flate と PNG predictor の最小候補を返す。
-/// dither=true のときは Floyd-Steinberg 誤差拡散を行う。
+/// Convert an image to 1-bit black and white (DeviceGray) at a luminance
+/// threshold and return the smallest of the Flate and PNG predictor candidates.
+/// With dither=true, apply Floyd-Steinberg error diffusion.
 pub(crate) fn encode_mono_1bit(
   img: &image::DynamicImage,
   threshold: f64,
@@ -491,8 +497,8 @@ mod tests {
   #[test]
   fn strip_jpeg_segments_drops_exif_and_keeps_app14() {
     let mut data = vec![0xff, 0xd8];
-    data.extend([0xff, 0xe1, 0x00, 0x06, b'E', b'x', b'i', b'f']); // APP1 (除去)
-    data.extend([0xff, 0xee, 0x00, 0x05, b'A', b'd', b'o']); // APP14 (保持)
+    data.extend([0xff, 0xe1, 0x00, 0x06, b'E', b'x', b'i', b'f']); // APP1 (removed)
+    data.extend([0xff, 0xee, 0x00, 0x05, b'A', b'd', b'o']); // APP14 (kept)
     data.extend([0xff, 0xda, 0x00, 0x02, 0xaa, 0xbb, 0xff, 0xd9]);
     let stripped = strip_jpeg_segments(&data).unwrap();
     assert!(!stripped.windows(4).any(|w| w == b"Exif"));

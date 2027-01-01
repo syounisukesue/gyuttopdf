@@ -1,16 +1,16 @@
 use crate::*;
 
-// PDF/A-2b を目指す整形。完全な適合は保証できない。
-// 出力インテントとXMP識別子を付け、JavaScript/アクションを落とし、
-// 埋め込まれていないフォントなど、直せない点は注記に残す。
+// Shaping toward PDF/A-2b. Full conformance cannot be guaranteed.
+// Attach an output intent and XMP identifier, drop JavaScript/actions, and
+// leave unfixable points such as unembedded fonts in the notes.
 
-/// PDF/A-2b へ寄せる整形を行う。
+/// Shape the document toward PDF/A-2b.
 pub(crate) fn make_pdfa(doc: &mut Document, stats: &mut Stats) {
   let removed = strip_actions(doc);
   if removed > 0 {
-    stats.notes.push(format!(
-      "PDF/A化のためJavaScript/アクションを{removed}件除去した"
-    ));
+    stats
+      .notes
+      .push(crate::msg!("pdfa.actions_removed", removed));
   }
   add_output_intent(doc);
   ensure_metadata(doc, stats);
@@ -18,19 +18,19 @@ pub(crate) fn make_pdfa(doc: &mut Document, stats: &mut Stats) {
   if doc.trailer.get(b"Encrypt").is_ok() {
     stats
       .notes
-      .push("暗号化されているためPDF/Aには適合しない".into());
+      .push(crate::msg!("pdfa.encrypted"));
   }
-  // PDF/A-2 は PDF 1.7 が土台。古い版表記だけ引き上げる。
+  // PDF/A-2 is based on PDF 1.7. Only raise an older version label.
   if doc.version.as_str() < "1.7" {
     doc.version = "1.7".into();
   }
   stats
     .notes
-    .push("PDF/A-2b整形を行ったが完全な適合は保証しない (色空間・注釈・透明などは未検証)".into());
+    .push(crate::msg!("pdfa.shaped_not_guaranteed"));
 }
 
-/// 全辞書から JavaScript とアクションの入口を落とす。
-/// 到達できなくなったアクション辞書自体は、後段の不要オブジェクト除去に任せる。
+/// Drop JavaScript and action entry points from all dictionaries.
+/// Action dictionaries that become unreachable are left to the later unused-object removal.
 fn strip_actions(doc: &mut Document) -> usize {
   let mut removed = 0;
   for obj in doc.objects.values_mut() {
@@ -51,7 +51,7 @@ fn strip_actions(doc: &mut Document) -> usize {
   removed
 }
 
-/// sRGB の出力インテントをカタログへ付ける。既存のものは置き換える。
+/// Attach an sRGB output intent to the catalog, replacing any existing one.
 fn add_output_intent(doc: &mut Document) {
   let mut profile_dict = Dictionary::new();
   profile_dict.set("N", 3i64);
@@ -110,12 +110,12 @@ fn fresh_xmp() -> String {
   )
 }
 
-/// 既存XMPの pdfaid 値を 2 / B へ寄せる。差し込めたら Some を返す。
+/// Move existing XMP pdfaid values to 2 / B. Return Some if inserted.
 fn patch_xmp(xmp: &str) -> Option<String> {
   if xmp.contains("pdfaid:part") {
     let mut out = xmp.to_string();
     for (tag, value) in [("part", "2"), ("conformance", "B")] {
-      // 要素形式 <pdfaid:part>1</pdfaid:part> と属性形式 pdfaid:part="1" の両方
+      // Both the element form <pdfaid:part>1</pdfaid:part> and the attribute form pdfaid:part="1"
       let open = format!("<pdfaid:{tag}>");
       if let Some(start) = out.find(&open) {
         let value_start = start + open.len();
@@ -142,7 +142,7 @@ fn patch_xmp(xmp: &str) -> Option<String> {
   Some(out)
 }
 
-/// カタログの /Metadata を用意し、pdfaid 識別子を入れる。
+/// Prepare the catalog /Metadata and put the pdfaid identifier in it.
 fn ensure_metadata(doc: &mut Document, stats: &mut Stats) {
   let existing_id = doc
     .catalog()
@@ -159,7 +159,7 @@ fn ensure_metadata(doc: &mut Document, stats: &mut Stats) {
     Some(None) => {
       stats
         .notes
-        .push("既存XMPメタデータを解釈できなかったため作り直した".into());
+        .push(crate::msg!("pdfa.xmp_rebuilt"));
       fresh_xmp()
     }
     None => fresh_xmp(),
@@ -167,14 +167,14 @@ fn ensure_metadata(doc: &mut Document, stats: &mut Stats) {
   let mut dict = Dictionary::new();
   dict.set("Type", Object::Name(b"Metadata".to_vec()));
   dict.set("Subtype", Object::Name(b"XML".to_vec()));
-  // PDF/A ではメタデータストリームを圧縮しない。Filter は付けない。
+  // Under PDF/A, do not compress the metadata stream. Add no Filter.
   let metadata_id = doc.add_object(Object::Stream(Stream::new(dict, xmp.into_bytes())));
   if let Ok(catalog) = doc.catalog_mut() {
     catalog.set("Metadata", Object::Reference(metadata_id));
   }
 }
 
-/// 埋め込まれていないフォントを列挙して注記する。埋め込み自体はしない。
+/// List unembedded fonts in a note. Do not embed them.
 fn report_unembedded_fonts(doc: &Document, stats: &mut Stats) {
   let mut missing: BTreeSet<String> = BTreeSet::new();
   for obj in doc.objects.values() {
@@ -182,7 +182,7 @@ fn report_unembedded_fonts(doc: &Document, stats: &mut Stats) {
     let Some(subtype) = get_name(doc, d, b"Subtype") else {
       continue;
     };
-    // Type3 はグリフ自体が文書内にある。CIDFont は Type0 側で判定する。
+    // Type3 glyphs are in the document itself. CIDFonts are judged on the Type0 side.
     if matches!(subtype, b"Type3" | b"CIDFontType0" | b"CIDFontType2") {
       continue;
     }
@@ -194,15 +194,14 @@ fn report_unembedded_fonts(doc: &Document, stats: &mut Stats) {
     }
     let name = get_name(doc, d, b"BaseFont")
       .map(|n| String::from_utf8_lossy(n).into_owned())
-      .unwrap_or_else(|| "(名前なし)".into());
+      .unwrap_or_else(|| crate::msg!("pdfa.unnamed_font"));
     missing.insert(name);
   }
   if !missing.is_empty() {
     let list: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
-    stats.notes.push(format!(
-      "埋め込まれていないフォントがあるためPDF/Aに適合しない: {}",
-      list.join(", ")
-    ));
+    stats
+      .notes
+      .push(crate::msg!("pdfa.unembedded_fonts", list.join(", ")));
   }
 }
 
@@ -219,7 +218,7 @@ fn font_is_embedded(doc: &Document, dict: &Dictionary, subtype: &[u8]) -> bool {
   if subtype != b"Type0" {
     return descriptor_is_embedded(doc, dict);
   }
-  // Type0 は子孫 CIDFont の FontDescriptor を見る
+  // For Type0, look at the descendant CIDFont's FontDescriptor
   let Some(descendants) = get(doc, dict, b"DescendantFonts").and_then(|o| o.as_array().ok()) else {
     return false;
   };
@@ -231,9 +230,10 @@ fn font_is_embedded(doc: &Document, dict: &Dictionary, subtype: &[u8]) -> bool {
     })
 }
 
-// ---------- sRGB ICCプロファイルの生成 ----------
-// 既存バイナリは写さず、sRGB の原色・白色点・伝達特性から組み立てる。
-// XYZ値は PCS の D50 白色点へ色順応した sRGB 原色。
+// ---------- sRGB ICC profile generation ----------
+// Do not copy an existing binary; build it from the sRGB primaries, white point,
+// and transfer characteristics.
+// The XYZ values are the sRGB primaries chromatically adapted to the PCS D50 white point.
 
 fn s15_fixed16(value: f64) -> [u8; 4] {
   ((value * 65536.0).round() as i32).to_be_bytes()
@@ -252,20 +252,20 @@ fn mluc_tag(text: &str) -> Vec<u8> {
   let utf16: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
   let mut out = b"mluc".to_vec();
   out.extend_from_slice(&[0; 4]);
-  out.extend_from_slice(&1u32.to_be_bytes()); // レコード数
-  out.extend_from_slice(&12u32.to_be_bytes()); // レコード長
+  out.extend_from_slice(&1u32.to_be_bytes()); // record count
+  out.extend_from_slice(&12u32.to_be_bytes()); // record length
   out.extend_from_slice(b"enUS");
   out.extend_from_slice(&(utf16.len() as u32).to_be_bytes());
-  out.extend_from_slice(&28u32.to_be_bytes()); // 文字列へのオフセット
+  out.extend_from_slice(&28u32.to_be_bytes()); // offset to the string
   out.extend_from_slice(&utf16);
   out
 }
 
-/// sRGB の伝達特性を parametricCurveType (関数型3) で表す。
+/// Express the sRGB transfer characteristics as parametricCurveType (function type 3).
 fn srgb_trc_tag() -> Vec<u8> {
   let mut out = b"para".to_vec();
   out.extend_from_slice(&[0; 4]);
-  out.extend_from_slice(&3u16.to_be_bytes()); // 関数型3
+  out.extend_from_slice(&3u16.to_be_bytes()); // function type 3
   out.extend_from_slice(&[0; 2]);
   // Y = (aX + b)^g (X >= d), Y = cX (X < d)
   for v in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
@@ -274,7 +274,7 @@ fn srgb_trc_tag() -> Vec<u8> {
   out
 }
 
-/// 最小構成の sRGB ICC v4 プロファイルを生成する。
+/// Generate a minimal sRGB ICC v4 profile.
 fn srgb_icc_profile() -> Vec<u8> {
   let desc = mluc_tag("sRGB IEC61966-2.1");
   let cprt = mluc_tag("Public domain sRGB profile generated by gyuttopdf");
@@ -283,7 +283,7 @@ fn srgb_icc_profile() -> Vec<u8> {
   let g_xyz = xyz_tag(0.38515, 0.71687, 0.09708);
   let b_xyz = xyz_tag(0.14307, 0.06061, 0.71410);
   let trc = srgb_trc_tag();
-  // 同じTRCを3タグで共有し、タグ表では同じオフセットを指す
+  // Share the same TRC across three tags, pointing at the same offset in the tag table
   let tags: [(&[u8; 4], &Vec<u8>); 9] = [
     (b"desc", &desc),
     (b"cprt", &cprt),
@@ -322,13 +322,13 @@ fn srgb_icc_profile() -> Vec<u8> {
   out[12..16].copy_from_slice(b"mntr");
   out[16..20].copy_from_slice(b"RGB ");
   out[20..24].copy_from_slice(b"XYZ ");
-  // 作成日時 (2026-01-01 00:00:00 UTC)。再現性のため固定する。
+  // Creation date/time (2026-01-01 00:00:00 UTC), fixed for reproducibility.
   for (i, v) in [2026u16, 1, 1, 0, 0, 0].iter().enumerate() {
     out[24 + i * 2..26 + i * 2].copy_from_slice(&v.to_be_bytes());
   }
   out[36..40].copy_from_slice(b"acsp");
-  out[64..68].copy_from_slice(&0u32.to_be_bytes()); // 知覚的レンダリングインテント
-  out[68..80].copy_from_slice(&xyz_tag(0.96422, 1.0, 0.82491)[8..20]); // D50 照明光
+  out[64..68].copy_from_slice(&0u32.to_be_bytes()); // perceptual rendering intent
+  out[68..80].copy_from_slice(&xyz_tag(0.96422, 1.0, 0.82491)[8..20]); // D50 illuminant
   out[80..84].copy_from_slice(b"gyut");
   out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
   for (sig, offset, size) in entries {
@@ -362,13 +362,13 @@ mod tests {
       sigs.push(String::from_utf8_lossy(&profile[base..base + 4]).into_owned());
       let offset = u32::from_be_bytes(profile[base + 4..base + 8].try_into().unwrap()) as usize;
       let len = u32::from_be_bytes(profile[base + 8..base + 12].try_into().unwrap()) as usize;
-      assert!(offset + len <= profile.len(), "タグが範囲外");
-      assert_eq!(offset % 4, 0, "タグは4バイト境界");
+      assert!(offset + len <= profile.len(), "tag out of range");
+      assert_eq!(offset % 4, 0, "tag is 4-byte aligned");
     }
     for expected in [
       "desc", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC",
     ] {
-      assert!(sigs.iter().any(|s| s == expected), "{expected} がない");
+      assert!(sigs.iter().any(|s| s == expected), "{expected} missing");
     }
   }
 

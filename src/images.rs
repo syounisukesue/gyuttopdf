@@ -1,6 +1,6 @@
 use crate::*;
 
-// ---------- 画像の再エンコード ----------
+// ---------- Image re-encoding ----------
 
 pub(crate) fn reencode_images(
   doc: &mut Document,
@@ -9,7 +9,7 @@ pub(crate) fn reencode_images(
   stats: &mut Stats,
 ) {
   crate::image_opt::optimize_smasks(doc, stats);
-  // パターン内で使われる画像は表示サイズが確定しないので縮小しない
+  // Images used inside patterns have no fixed display size, so do not downscale them
   let mut no_downscale: HashSet<ObjectId> = HashSet::new();
   for obj in doc.objects.values() {
     let Object::Stream(s) = obj else { continue };
@@ -50,26 +50,23 @@ pub(crate) fn reencode_images(
     }
   }
   if budget.skipped_pixels > 0 {
-    stats.notes.push(format!(
-      "画素数上限を超える画像{}件の再エンコードを見送った",
-      budget.skipped_pixels
-    ));
+    stats
+      .notes
+      .push(crate::msg!("images.skipped_pixel_limit", budget.skipped_pixels));
   }
   if budget.skipped_memory > 0 {
-    stats.notes.push(format!(
-      "画像メモリ上限を超える画像{}件の再エンコードを見送った",
-      budget.skipped_memory
-    ));
+    stats
+      .notes
+      .push(crate::msg!("images.skipped_memory_limit", budget.skipped_memory));
   }
   if budget.skipped_stream > 0 {
-    stats.notes.push(format!(
-      "展開サイズ上限を超える画像{}件の再エンコードを見送った",
-      budget.skipped_stream
-    ));
+    stats
+      .notes
+      .push(crate::msg!("images.skipped_stream_limit", budget.skipped_stream));
   }
   if budget.skipped_mono_smask > 0 {
-    stats.notes.push(format!(
-      "SMask がある画像{}件は透過保持のため2値化の対象から外した",
+    stats.notes.push(crate::msg!(
+      "images.skipped_mono_smask",
       budget.skipped_mono_smask
     ));
   }
@@ -84,7 +81,7 @@ struct ImageBudget {
   skipped_mono_smask: usize,
 }
 
-/// Ok(Some((削減bytes, 縮小したか))) / Ok(None): 対象外か縮まない
+/// Ok(Some((bytes saved, whether downscaled))) / Ok(None): not applicable or no shrinkage
 fn reencode_one_image(
   doc: &mut Document,
   id: ObjectId,
@@ -97,11 +94,11 @@ fn reencode_one_image(
     .objects
     .get(&id)
     .and_then(|o| o.as_stream().ok())
-    .ok_or("画像ストリームが読めない")?
+    .ok_or_else(|| crate::msg!("images.unreadable_stream"))?
     .clone();
   let dict = &stream.dict;
-  let width = get_i64(doc, dict, b"Width").ok_or("Widthなし")? as u32;
-  let height = get_i64(doc, dict, b"Height").ok_or("Heightなし")? as u32;
+  let width = get_i64(doc, dict, b"Width").ok_or_else(|| crate::msg!("images.missing_width"))? as u32;
+  let height = get_i64(doc, dict, b"Height").ok_or_else(|| crate::msg!("images.missing_height"))? as u32;
   if width == 0 || height == 0 {
     return Ok(None);
   }
@@ -110,7 +107,8 @@ fn reencode_one_image(
     budget.skipped_pixels += 1;
     return Ok(None);
   }
-  // 展開＋リサイズ作業分の概算メモリ (4 bytes/px × 2 バッファ) で上限を守る
+  // Enforce the limit with estimated memory for decompression plus resizing
+  // (4 bytes/px x 2 buffers)
   let est_mem = (pixels as usize).saturating_mul(8);
   if est_mem > MAX_IMAGE_MEMORY_BYTES
     || budget.used_bytes.saturating_add(est_mem) > MAX_TOTAL_IMAGE_MEMORY_BYTES
@@ -123,11 +121,13 @@ fn reencode_one_image(
     return Ok(None);
   }
   if dict.has(b"Mask") || dict.has(b"ImageMask") {
-    return Ok(None); // 色キー透過はJPEG化で壊れる
+    return Ok(None); // color-key transparency would break under JPEG encoding
   }
   if opts.color == Some(ColorTarget::Mono) && dict.has(b"SMask") {
     budget.skipped_mono_smask += 1;
-    return Ok(None); // 透過の意味が変わるため SMask 付き画像は2値化対象から外す
+    // SMask images are excluded from binarization because the meaning of
+    // transparency would change
+    return Ok(None);
   }
   if let Some(decode) = get(doc, dict, b"Decode").and_then(|o| o.as_array().ok()) {
     let vals: Vec<f64> = decode
@@ -146,7 +146,7 @@ fn reencode_one_image(
   let Some(kind) = image_kind(doc, dict) else {
     return Ok(None);
   };
-  // 変換後のチャンネル数 (CMYK と Indexed は RGB 化する)
+  // Channel count after conversion (CMYK and Indexed become RGB)
   let channels: usize = match opts.color {
     Some(ColorTarget::Gray | ColorTarget::Mono) => 1,
     Some(ColorTarget::Cmyk) => 4,
@@ -155,7 +155,7 @@ fn reencode_one_image(
       _ => 3,
     },
   };
-  // 色変換が必要な画像は、縮小できなくても再符号化する
+  // Images that need color conversion are re-encoded even if they cannot be downscaled
   let needs_convert = match opts.color {
     Some(ColorTarget::Gray) => !matches!(kind, ImageKind::Gray),
     Some(ColorTarget::Mono) => !(matches!(kind, ImageKind::Gray) && bpc == 1),
@@ -171,7 +171,7 @@ fn reencode_one_image(
   let mut source_jpeg: Option<Vec<u8>> = None;
   let mut photo = true;
   let img: image::DynamicImage = if filters.last().map(|f| f.as_slice()) == Some(b"DCTDecode") {
-    // PowerPoint等の [FlateDecode DCTDecode] 二重ラップを剥がす
+    // Strip double wrapping such as PowerPoint's [FlateDecode DCTDecode]
     let jpeg = strip_to_dct(&stream, &filters)?;
     let comps = jpeg_components(&jpeg);
     let cmyk_app14 = comps == Some(4) && matches!(jpeg_adobe_transform(&jpeg), Some(0 | 2));
@@ -191,23 +191,23 @@ fn reencode_one_image(
       return Ok(None);
     }
     let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-      .map_err(|e| format!("JPEGを読めない画像を残した: {e}"))?;
+      .map_err(|e| crate::msg!("images.unreadable_jpeg_kept", e))?;
     source_jpeg = Some(jpeg);
     decoded
   } else if decodable(&filters) {
     let raw = match decompress_stream_limited(&stream, MAX_STREAM_DECOMPRESSED_BYTES) {
       Ok(v) => v,
-      Err(e) if e.contains("上限") => {
+      Err(e) if e.contains("上限") || e.contains("limit") => {
         budget.skipped_stream += 1;
         return Ok(None);
       }
-      Err(e) => return Err(format!("画像ストリームを解けない: {e}")),
+      Err(e) => return Err(crate::msg!("images.stream_decode_failed", e)),
     };
     let Some(rgb_or_gray) = expand_pixels(&raw, width, height, bpc, &kind) else {
       return Ok(None);
     };
-    // 色数の少ない画像 (アイコン・罫線・図表) はJPEG化で劣化するので、
-    // 縮小できる場合だけ Flate で再符号化する
+    // Images with few colors (icons, rules, charts) degrade under JPEG,
+    // so re-encode them with Flate only when they can be downscaled
     let src_channels = match kind {
       ImageKind::Gray => 1,
       _ => 3,
@@ -215,15 +215,17 @@ fn reencode_one_image(
     photo = looks_like_photo(&rgb_or_gray, src_channels);
     if src_channels == 3 {
       image::DynamicImage::ImageRgb8(
-        image::RgbImage::from_raw(width, height, rgb_or_gray).ok_or("画素数が合わない")?,
+        image::RgbImage::from_raw(width, height, rgb_or_gray)
+          .ok_or_else(|| crate::msg!("images.pixel_count_mismatch"))?,
       )
     } else {
       image::DynamicImage::ImageLuma8(
-        image::GrayImage::from_raw(width, height, rgb_or_gray).ok_or("画素数が合わない")?,
+        image::GrayImage::from_raw(width, height, rgb_or_gray)
+          .ok_or_else(|| crate::msg!("images.pixel_count_mismatch"))?,
       )
     }
   } else {
-    return Ok(None); // JPXDecode / JBIG2 / CCITT 等
+    return Ok(None); // JPXDecode / JBIG2 / CCITT etc.
   };
   if img.width() != width || img.height() != height {
     return Ok(None);
@@ -234,7 +236,7 @@ fn reencode_one_image(
     img
   };
 
-  // 表示サイズから目標ピクセル数を決める
+  // Decide the target pixel count from the display size
   let (mut target_w, mut target_h) = (width, height);
   if opts.dpi > 0.0
     && !no_downscale.contains(&id)
@@ -251,7 +253,7 @@ fn reencode_one_image(
     }
   }
 
-  // SMask がある場合、縮小するならマスクも同じ倍率で縮小できる場合だけ行う
+  // When there is an SMask, downscale only if the mask can be downscaled by the same factor
   let smask_id = dict.get(b"SMask").ok().and_then(|o| o.as_reference().ok());
   let mut smask_new: Option<(ObjectId, Vec<u8>, u32, u32)> = None;
   if (target_w != width || target_h != height)
@@ -272,7 +274,8 @@ fn reencode_one_image(
   } else {
     img
   };
-  // 写真はJPEG、図表はグレー化・Indexed・PNG predictor の最小候補、CMYK は Flate 生画素
+  // Photos become JPEG; charts take the smallest of the grayscale, Indexed, and
+  // PNG predictor candidates; CMYK uses raw Flate pixels
   let (encoded, filter_name, cs_obj, bpc_out, decode_parms): (
     Vec<u8>,
     &[u8],
@@ -363,7 +366,7 @@ fn reencode_one_image(
     .objects
     .get_mut(&id)
     .and_then(|o| o.as_stream_mut().ok())
-    .ok_or("画像ストリームが消えた")?;
+    .ok_or_else(|| crate::msg!("images.stream_vanished"))?;
   if let Some(parms) = decode_parms {
     stream.dict.set("DecodeParms", Object::Dictionary(parms));
   } else {

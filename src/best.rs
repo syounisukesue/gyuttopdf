@@ -1,9 +1,11 @@
 use crate::analyze::PredictedBest;
 use crate::*;
 
-// --best / --chain: 独立な試行を並列実行し、最小のものを採用する。
-// 子プロセスの一時出力は Drop で確実に削除し、中間段の非縮小フォールバックを防ぐため
-// 子には --allow-larger を渡して最終段でのみ元サイズと比較する。
+// --best / --chain: run independent trials in parallel and adopt the
+// smallest. Temporary child outputs are removed reliably via Drop, and
+// children get --allow-larger so the non-shrinking fallback does not trigger
+// at intermediate stages; only the final stage compares against the
+// original size.
 type Trial = (String, std::path::PathBuf, usize);
 
 struct TempFiles {
@@ -56,6 +58,10 @@ fn color_flag(color: Option<ColorTarget>) -> Option<&'static str> {
 
 fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
   args.push("--allow-larger".into());
+  if let Some(lang) = &opts.lang {
+    args.push("--lang".into());
+    args.push(lang.into());
+  }
   if let Some(flag) = color_flag(opts.color) {
     args.push(flag.into());
   }
@@ -72,7 +78,7 @@ fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
     args.push("--subset-form-fonts".into());
   }
   if let Some(name) = &opts.password_env {
-    // 子へはパスワードそのものではなく環境変数名を引き継ぐ
+    // Pass the environment variable name to children, not the password itself.
     args.push("--password-env".into());
     args.push(name.into());
   } else if let Some(pw) = &opts.password {
@@ -84,8 +90,8 @@ fn append_common_child_args(args: &mut Vec<std::ffi::OsString>, opts: &Opts) {
   }
 }
 
-/// 入力の大きさで同時実行数を制限する。画像メモリ予算はプロセスごとのため、
-/// 大きい入力では並列数を落として合計のメモリ消費を抑える。
+/// Limit concurrency by input size. The image memory budget is per process,
+/// so larger inputs run fewer trials in parallel to cap total memory use.
 fn parallel_limit(total: usize) -> usize {
   if total > 32 * 1024 * 1024 {
     1
@@ -144,18 +150,15 @@ pub(crate) fn run_best(
   total: usize,
   predicted: PredictedBest,
 ) -> Result<(), String> {
-  // 既定では解析の予測で候補を絞る。遅い gs 2回起動を避けつつ 3 候補試し、
-  // --best=all のときだけ 5 候補すべて試す。
+  // By default, narrow the candidates using the analysis prediction: try 3
+  // candidates while avoiding two slow gs runs. Only --best=all tries all 5.
   let want_standard = opts.best_all;
   let want_hybrid = opts.best_all || predicted != PredictedBest::StrongThenGs;
   let want_rev = opts.best_all || predicted == PredictedBest::StrongThenGs;
   if !opts.best_all {
-    println!(
-      "解析の予測: {} (候補を絞って試行する。--best=all で5候補すべて)",
-      predicted.label()
-    );
+    println!("{}", crate::msg!("best.predicted", predicted.label()));
   }
-  let exe = std::env::current_exe().map_err(|e| format!("自分自身を起動できない: {e}"))?;
+  let exe = std::env::current_exe().map_err(|e| crate::msg!("best.cannot_spawn_self", e))?;
   let mut temps = TempFiles::new();
   let (std_out, strong_out, gs_out) = (
     temps.make("standard"),
@@ -190,9 +193,11 @@ pub(crate) fn run_best(
     a
   };
 
-  // 第1段: standard / strong / gs は独立なので並列に回す。同時実行数は入力サイズで制限する。
+  // Stage 1: standard / strong / gs are independent, so run them in parallel.
+  // Concurrency is limited by input size.
   let limit = parallel_limit(total);
-  // 試さない候補はジョブに入れない。並列数の枠を空ジョブで消費しないため
+  // Candidates that are not tried get no job, so empty jobs do not consume
+  // parallel slots.
   let mut jobs: Vec<TrialJob<'_>> = Vec::new();
   if want_standard {
     jobs.push(Box::new(|| {
@@ -229,10 +234,10 @@ pub(crate) fn run_best(
     }
   }
   if gs_len.is_none() {
-    println!("gs試行はスキップした (gs が見つからないか失敗した)");
+    println!("{}", crate::msg!("best.gs_trial_skipped"));
   }
 
-  // 第2段: 両順序の組み合わせも独立なので並列に回す。
+  // Stage 2: the two orderings are also independent, so run them in parallel.
   let jobs: Vec<Box<dyn FnOnce() -> Option<usize> + Send + '_>> = vec![
     Box::new(|| {
       want_hybrid
@@ -264,14 +269,19 @@ pub(crate) fn run_best(
     }
   }
   if results.is_empty() {
-    return Err("どの試行も成功しなかった".into());
+    return Err(crate::msg!("best.no_trial_succeeded"));
   }
 
-  println!("試行結果 (入力 {total} bytes):");
+  println!("{}", crate::msg!("best.trial_results", total));
   for (label, _, len) in &results {
     println!(
-      "  gyuttopdf {label}: {len} bytes ({:.1}%削減)",
-      (1.0 - *len as f64 / total.max(1) as f64) * 100.0
+      "{}",
+      crate::msg!(
+        "best.trial_line",
+        label,
+        len,
+        format!("{:.1}", (1.0 - *len as f64 / total.max(1) as f64) * 100.0)
+      )
     );
   }
   let (label, path, len) = results
@@ -281,28 +291,28 @@ pub(crate) fn run_best(
     .clone();
   if len >= total && !opts.allow_larger {
     let bytes = std::fs::read(&opts.input)
-      .map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
+      .map_err(|e| crate::msg!("main.cannot_read", opts.input.display(), e))?;
     write_atomic(output, &bytes)?;
-    println!("  縮まなかったため入力をそのまま書いた (--allow-larger で強制可)");
+    println!("  {}", crate::msg!("main.not_smaller_kept"));
   } else {
-    let bytes = std::fs::read(&path).map_err(|e| format!("試行結果を読めない: {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| crate::msg!("best.cannot_read_trial", e))?;
     write_atomic(output, &bytes)?;
     println!(
-      "  採用: gyuttopdf {label} ({len} bytes) -> {}",
-      output.display()
+      "{}",
+      crate::msg!("best.adopted", label, len, output.display())
     );
     if label.contains("via-gs") || label.contains("gs,") || label.contains(",gs") {
-      println!("  警告: gs の再蒸留を含むため構造ツリー・レイヤー・注釈の一部は失われる");
+      println!("  {}", crate::msg!("main.warning", crate::msg!("best.gs_warning")));
     } else if label.contains("strong") {
-      println!("  警告: strong は構造ツリーとヒンティングを落とす");
+      println!("  {}", crate::msg!("main.warning", crate::msg!("best.strong_warning")));
     }
   }
   Ok(())
 }
 
-// --chain gs,strong / strong,gs: 組み合わせ圧縮を単独で実行する。
+// --chain gs,strong / strong,gs: run combined compression on its own.
 pub(crate) fn run_chain(opts: &Opts, output: &std::path::Path, total: usize) -> Result<(), String> {
-  let exe = std::env::current_exe().map_err(|e| format!("自分自身を起動できない: {e}"))?;
+  let exe = std::env::current_exe().map_err(|e| crate::msg!("best.cannot_spawn_self", e))?;
   let chain = opts.chain.as_deref().unwrap_or_default();
   let stages: Vec<&str> = chain.split(',').collect();
   let mut temps = TempFiles::new();
@@ -328,29 +338,32 @@ pub(crate) fn run_chain(opts: &Opts, output: &std::path::Path, total: usize) -> 
     args.push("-o".into());
     args.push(out.as_os_str().into());
     let len =
-      run_child(&exe, &args, &out).ok_or_else(|| format!("組み合わせの段 {stage} が失敗した"))?;
-    println!("  段{}: {stage} -> {len} bytes", i + 1);
+      run_child(&exe, &args, &out).ok_or_else(|| crate::msg!("best.stage_failed", stage))?;
+    println!("{}", crate::msg!("best.stage_line", i + 1, stage, len));
     current = out;
   }
-  let bytes = std::fs::read(&current).map_err(|e| format!("結果を読めない: {e}"))?;
+  let bytes = std::fs::read(&current).map_err(|e| crate::msg!("best.cannot_read_result", e))?;
   if bytes.len() >= total && !opts.allow_larger {
     let input = std::fs::read(&opts.input)
-      .map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
+      .map_err(|e| crate::msg!("main.cannot_read", opts.input.display(), e))?;
     write_atomic(output, &input)?;
-    println!("縮まなかったため入力をそのまま書いた (--allow-larger で強制可)");
+    println!("{}", crate::msg!("main.not_smaller_kept"));
   } else {
     write_atomic(output, &bytes)?;
     println!(
-      "{} -> {}: {} -> {} bytes ({:.1}%削減)",
-      opts.input.display(),
-      output.display(),
-      total,
-      bytes.len(),
-      (1.0 - bytes.len() as f64 / total.max(1) as f64) * 100.0
+      "{}",
+      crate::msg!(
+        "main.result_reduction",
+        opts.input.display(),
+        output.display(),
+        total,
+        bytes.len(),
+        format!("{:.1}", (1.0 - bytes.len() as f64 / total.max(1) as f64) * 100.0)
+      )
     );
   }
   if stages.contains(&"gs") {
-    println!("  警告: gs の再蒸留を含むため構造ツリー・レイヤー・注釈の一部は失われる");
+    println!("  {}", crate::msg!("main.warning", crate::msg!("best.gs_warning")));
   }
   Ok(())
 }

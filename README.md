@@ -114,6 +114,7 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--password-env NAME`: read the password from environment variable `NAME` instead of the command line
 - `--allow-larger`: write the output even when it is larger than the input
 - `--force`: process signed PDFs anyway (the signature becomes invalid)
+- `--lang CODE`: message language, `en` or `ja` (default: the `GYUTTOPDF_LANG` environment variable, then English; the system locale is not used)
 
 gyuttopdf validates option combinations before processing. It exits with an error and writes no output for the following combinations:
 

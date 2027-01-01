@@ -11,13 +11,13 @@ fn collect_callers(doc: &Document) -> Vec<Caller> {
   }
   for &page_id in &pages {
     for sid in doc.get_page_contents(page_id) {
-      // 複数ページで共有されるコンテンツは書き換えると他へ波及する
+      // Rewriting content shared by multiple pages would affect the others
       if stream_owners.get(&sid) == Some(&1) {
         callers.push(Caller(sid, page_id, true));
       }
     }
   }
-  // 参照が消えた Form を数えると、使用回数が水増しされて子の展開が止まる。
+  // Counting Forms whose references are gone inflates usage counts and stops child expansion.
   let mut seen: HashSet<ObjectId> = HashSet::new();
   let mut queue: Vec<Caller> = callers.iter().map(|c| Caller(c.0, c.1, c.2)).collect();
   while let Some(caller) = queue.pop() {
@@ -161,14 +161,14 @@ fn expand_in_caller(
     return 0;
   };
   let xobjects = xobject_map(doc, &resources);
-  // 呼び出し側のアルファ (ca, CA) を追跡する。ページと透明度グループ
+  // Track the caller's alpha (ca, CA). Pages and transparency groups
   let caller_is_group = !caller.2
     && doc
       .objects
       .get(&caller.1)
       .and_then(dict_of)
       .is_some_and(|d| d.get(b"Group").is_ok());
-  // 不明なアルファは NaN で表す
+  // Represent unknown alpha as NaN
   let init = if caller.2 || caller_is_group {
     (1.0, 1.0)
   } else {
@@ -225,7 +225,7 @@ fn expand_in_caller(
   if expanded_names.is_empty() {
     return 0;
   }
-  // 資源は複製済みの辞書へ登録し、共有・継承先を汚さない
+  // Register resources in the cloned dictionary so shared/inherited dictionaries are not polluted
   for (cat, name, entry) in additions {
     if let Some(d) = category_dict_mut(doc, &mut resources, cat) {
       d.set(String::from_utf8_lossy(&name).into_owned(), entry);
@@ -252,7 +252,7 @@ fn expand_in_caller(
   }
   expanded_names.len()
 }
-/// カテゴリ辞書を、間接参照なら複製してから可変で返す。
+/// Return a category dictionary mutably, cloning it first if it is an indirect reference.
 fn category_dict_mut<'a>(
   doc: &Document,
   resources: &'a mut Dictionary,
@@ -284,7 +284,7 @@ pub(crate) fn inline_forms(doc: &mut Document, stats: &mut Stats, aggressive: bo
     let mut counter = 0usize;
     let mut total = 0usize;
     let mut skipped_group: HashSet<ObjectId> = HashSet::new();
-    // 入れ子は繰り返しパスで内側から畳む
+    // Fold nesting from the inside over repeated passes
     for _ in 0..64 {
         let callers = collect_callers(doc);
         let mut usage: HashMap<ObjectId, usize> = HashMap::new();
@@ -309,7 +309,7 @@ pub(crate) fn inline_forms(doc: &mut Document, stats: &mut Stats, aggressive: bo
         if expanded == 0 { break; }
     }
     if !skipped_group.is_empty() {
-        stats.notes.push(format!("透明度グループ (isolated/knockout) のため展開を見送った Form が{}件ある", skipped_group.len()));
+        stats.notes.push(crate::msg!("inline.skipped_transparency_group", skipped_group.len()));
     }
     total
 }

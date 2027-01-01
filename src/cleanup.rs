@@ -3,15 +3,15 @@ use crate::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-// 文書の整理: 付随情報の除去、同一オブジェクトの統合、
-// 幅配列と ToUnicode の圧縮。
+// Document cleanup: removing auxiliary information, merging identical
+// objects, and compacting width arrays and ToUnicode.
 
-/// 制作ソフトの私的データなど、表示に効かない付随情報を落とす。
+/// Drop auxiliary information that does not affect rendering, such as authoring tools' private data.
 pub(crate) fn strip_auxiliary(doc: &mut Document) -> usize {
   let mut removed = 0;
   for obj in doc.objects.values_mut() {
     if let Some(d) = dict_of_mut(obj) {
-      // PieceInfo は Illustrator 等の編集用私的データで、大きいことがある
+      // PieceInfo is private editing data (Illustrator and the like) and can be large.
       if d.remove(b"PieceInfo").is_some() {
         removed += 1;
       }
@@ -31,7 +31,7 @@ fn object_key(obj: &Object) -> Option<u64> {
   let mut hasher = DefaultHasher::new();
   match obj {
     Object::Stream(s) => {
-      // ストリームは辞書 (Length除く) と生データで同一判定する
+      // Streams are judged identical by dictionary (except Length) and raw data.
       0u8.hash(&mut hasher);
       let mut dict = s.dict.clone();
       dict.remove(b"Length");
@@ -63,9 +63,9 @@ fn objects_same_for_dedup(a: &Object, b: &Object) -> bool {
   }
 }
 
-/// 同一内容のオブジェクトを1つに統合する。統合した件数を返す。
+/// Merge objects with identical content into one. Returns the number merged.
 pub(crate) fn dedup_objects(doc: &mut Document) -> usize {
-  // 同一性そのものに意味があるものは統合しない
+  // Do not merge objects whose identity itself carries meaning.
   const EXCLUDED_TYPES: &[&[u8]] = &[
     b"Page",
     b"Pages",
@@ -153,7 +153,7 @@ pub(crate) fn dedup_objects(doc: &mut Document) -> usize {
   count
 }
 
-/// CIDフォントの幅配列 /W を、既定幅 DW と範囲指定で詰め直す。
+/// Repack a CID font's width array /W using the default width DW and ranges.
 pub(crate) fn compact_widths(doc: &mut Document) -> usize {
   let mut changed = 0;
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
@@ -215,7 +215,7 @@ pub(crate) fn compact_widths(doc: &mut Document) -> usize {
     if !ok || widths.is_empty() {
       continue;
     }
-    // DW は変えない。W に載っていない CID の幅が変わってしまうため。
+    // DW is left unchanged; otherwise widths of CIDs not listed in W would change.
     let dw = get(doc, &dict, b"DW")
       .and_then(|o| o.as_float_f64().ok())
       .unwrap_or(1000.0);
@@ -227,7 +227,7 @@ pub(crate) fn compact_widths(doc: &mut Document) -> usize {
     let mut j = 0;
     while j < entries.len() {
       let (start, width) = entries[j];
-      // 同じ幅が続く範囲は cfirst clast w 形式にする
+      // A run of equal widths becomes the cfirst clast w form.
       let mut end = j;
       while end + 1 < entries.len()
         && entries[end + 1].0 == entries[end].0 + 1
@@ -241,7 +241,7 @@ pub(crate) fn compact_widths(doc: &mut Document) -> usize {
         new_w.push(Object::Real(width));
         j = end + 1;
       } else {
-        // 連続するCIDは c [w1 w2 ...] 形式にまとめる
+        // Consecutive CIDs are grouped in the c [w1 w2 ...] form.
         let mut list = vec![Object::Real(width)];
         let mut k = j;
         while k + 1 < entries.len() && entries[k + 1].0 == entries[k].0 + 1 {
@@ -271,7 +271,7 @@ pub(crate) fn compact_widths(doc: &mut Document) -> usize {
   changed
 }
 
-/// ToUnicode CMap を bfrange 形式で詰め直す。
+/// Repack a ToUnicode CMap in bfrange form.
 pub(crate) fn compact_tounicode(doc: &mut Document) -> usize {
   let mut changed = 0;
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
@@ -307,7 +307,7 @@ pub(crate) fn compact_tounicode(doc: &mut Document) -> usize {
   changed
 }
 
-/// <XXXX> <YYYY> 形式の bfchar と bfrange を読む (2バイトコード前提)。
+/// Read bfchar and bfrange entries in <XXXX> <YYYY> form (2-byte codes assumed).
 fn parse_cmap_entries(data: &[u8]) -> Option<BTreeMap<u16, Vec<u32>>> {
   let text = String::from_utf8_lossy(data);
   let tokens: Vec<&str> = text.split_whitespace().collect();
@@ -415,7 +415,7 @@ fn build_cmap(map: &BTreeMap<u16, Vec<u32>>) -> Vec<u8> {
     }
     hex
   };
-  // 連続コードでUnicodeも1ずつ増える範囲は bfrange にする
+  // Ranges where consecutive codes also step Unicode by one become bfrange.
   let entries: Vec<(u16, &Vec<u32>)> = map.iter().map(|(c, u)| (*c, u)).collect();
   let mut ranges: Vec<String> = Vec::new();
   let mut chars: Vec<String> = Vec::new();
@@ -528,7 +528,7 @@ pub(crate) fn strip_metadata(doc: &mut Document) -> usize {
   if doc.trailer.remove(b"Info").is_some() {
     count += 1;
   }
-  // ページのサムネイルも落とす
+  // Drop page thumbnails too.
   let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
   for pid in pages {
     if let Some(d) = doc.objects.get_mut(&pid).and_then(dict_of_mut)

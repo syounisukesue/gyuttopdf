@@ -1,9 +1,11 @@
-// gyuttopdf: PDF圧縮CLI。
+// gyuttopdf: a PDF compression CLI.
 //
-// Zenn記事「【PDF圧縮】約40年続く業界標準Ghostscriptを、Rust 自前実装で抜いた話」
-// (https://zenn.dev/ikora/articles/b50ca6275eddc9) で紹介された手法のうち、
-// 手法を、許諾ライセンスの部品だけで実装したもの。
-// Karui本体はOSSではないため、コードは一切写していない。手法の再実装である。
+// It implements, using only permissively licensed parts, techniques
+// introduced in the Zenn article
+// 「【PDF圧縮】約40年続く業界標準Ghostscriptを、Rust 自前実装で抜いた話」
+// (https://zenn.dev/ikora/articles/b50ca6275eddc9).
+// Karui itself is not OSS, so no code was copied; this is a reimplementation
+// of the techniques.
 
 pub(crate) use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) use std::io::Write;
@@ -39,6 +41,7 @@ mod fontmerge;
 mod fonts;
 mod form;
 mod glyph_names;
+mod i18n;
 mod gray;
 mod guard;
 mod hinting;
@@ -106,6 +109,7 @@ pub(crate) enum Subset {
   PdfUa1,
 }
 
+#[derive(Debug)]
 pub(crate) struct Opts {
   pub(crate) input: PathBuf,
   pub(crate) output: Option<PathBuf>,
@@ -147,6 +151,7 @@ pub(crate) struct Opts {
   pub(crate) password: Option<String>,
   pub(crate) password_env: Option<String>,
   pub(crate) force: bool,
+  pub(crate) lang: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -185,18 +190,19 @@ pub(crate) fn run() -> Result<(), String> {
   if let Some(name) = &opts.password_env {
     match std::env::var(name) {
       Ok(v) if !v.is_empty() => opts.password = Some(v),
-      Ok(_) => return Err(format!("--password-env {name}: 環境変数が空である")),
-      Err(_) => return Err(format!("--password-env {name}: 環境変数が設定されていない")),
+      Ok(_) => return Err(crate::msg!("main.password_env_empty", name)),
+      Err(_) => return Err(crate::msg!("main.password_env_unset", name)),
     }
   }
   let input_bytes =
-    std::fs::read(&opts.input).map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
+    std::fs::read(&opts.input)
+      .map_err(|e| crate::msg!("main.cannot_read", opts.input.display(), e))?;
   if opts.analyze {
     let (doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
     if let Some(ref w) = enc_warn
       && !opts.json
     {
-      println!("警告: {w}");
+      println!("{}", crate::msg!("main.warning", w));
     }
     let (version, claims) = detect_input(&doc, &input_bytes);
     analyze::analyze(
@@ -215,15 +221,15 @@ pub(crate) fn run() -> Result<(), String> {
     .clone()
     .unwrap_or_else(|| default_output(&opts.input));
   if same_file(&opts.input, &output) {
-    return Err("出力先が入力と同じ".into());
+    return Err(crate::msg!("main.output_same_as_input"));
   }
   if opts.chain.is_some() || opts.best {
     let (doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
     if let Some(w) = enc_warn {
-      println!("  警告: {w}");
+      println!("  {}", crate::msg!("main.warning", w));
     }
     if !opts.force && has_signature(&doc) {
-      return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
+      return Err(crate::msg!("main.signed_pdf"));
     }
     if opts.chain.is_some() {
       return best::run_chain(&opts, &output, input_bytes.len());
@@ -244,11 +250,11 @@ pub(crate) fn run() -> Result<(), String> {
         |s| s.has_signature,
       );
       if signed {
-        return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
+        return Err(crate::msg!("main.signed_pdf"));
       }
     }
     if opts.strict {
-      return Err("--strict: gs の再蒸留では構造や注釈が失われるため中止する".into());
+      return Err(crate::msg!("main.strict_gs"));
     }
     let tmp_out = temp_output_path(&output);
     if let Err(e) = run_via_gs(&opts, &tmp_out) {
@@ -269,39 +275,42 @@ pub(crate) fn run() -> Result<(), String> {
     } else {
       if let Err(e) = std::fs::rename(&tmp_out, &output) {
         let _ = std::fs::remove_file(&tmp_out);
-        return Err(format!("{} を書けない: {e}", output.display()));
+        return Err(crate::msg!("main.cannot_write", output.display(), e));
       }
       (gs_len, false)
     };
     let before = (input_bytes.len() as f64).max(1.0);
     println!(
-      "{} -> {}: {} -> {} bytes ({:.1}%削減)",
-      opts.input.display(),
-      output.display(),
-      input_bytes.len(),
-      after,
-      (1.0 - after as f64 / before) * 100.0
+      "{}",
+      crate::msg!(
+        "main.result_reduction",
+        opts.input.display(),
+        output.display(),
+        input_bytes.len(),
+        after,
+        format!("{:.1}", (1.0 - after as f64 / before) * 100.0)
+      )
     );
     if !kept_input {
-      println!("  警告: gs の再蒸留のため構造ツリー・レイヤー・注釈の一部は失われる");
+      println!("  {}", crate::msg!("main.warning", crate::msg!("main.gs_redistill_warning")));
     }
     if let Some(w) = enc_warn {
       if kept_input {
-        println!("  注記: 入力をそのまま書いたため暗号化と権限制限は残る");
+        println!("  {}", crate::msg!("main.note", crate::msg!("main.encryption_kept_note")));
       } else {
-        println!("  警告: {w}");
+        println!("  {}", crate::msg!("main.warning", w));
       }
     }
     if let Some(reason) = gs_verify_err {
-      println!("  警告: 出力の自己検証に失敗したため入力をそのまま書いた: {reason}");
+      println!("  {}", crate::msg!("main.warning", crate::msg!("main.verify_failed_kept", reason)));
     } else if kept_input {
-      println!("  注記: 縮まなかったため入力をそのまま書いた (--allow-larger で強制可)");
+      println!("  {}", crate::msg!("main.note", crate::msg!("main.not_smaller_kept")));
     }
     return Ok(());
   }
   let (mut doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
   if !opts.force && has_signature(&doc) {
-    return Err("署名付きPDFは処理すると署名が無効になる。続けるなら --force".into());
+    return Err(crate::msg!("main.signed_pdf"));
   }
   let input_snapshot = capture_snapshot(&doc);
 
@@ -311,8 +320,9 @@ pub(crate) fn run() -> Result<(), String> {
   }
   let (in_version, in_claims) = detect_input(&doc, &input_bytes);
   if !in_claims.is_empty() {
-    stats.notes.push(format!(
-      "入力は PDF {in_version}、{} の適合を主張している",
+    stats.notes.push(crate::msg!(
+      "main.input_claims",
+      in_version,
       in_claims.join(" / ")
     ));
   }
@@ -320,13 +330,13 @@ pub(crate) fn run() -> Result<(), String> {
   if !opts.brotli {
     let n = decode_brotli_input(&mut doc);
     if n > 0 {
-      // 互換性のための変換は、膨らんでも書く
+      // A compatibility conversion is written even if it grows the file.
       force_write = true;
     }
     if n > 0 {
       stats
         .warnings
-        .push(format!("BrotliDecode のストリーム {n}件を Flate へ戻した"));
+        .push(crate::msg!("main.brotli_decoded", n));
     }
   }
   if opts.inline_forms {
@@ -334,7 +344,7 @@ pub(crate) fn run() -> Result<(), String> {
     if opts.aggressive {
       stats
         .warnings
-        .push("aggressive: 透明度グループも畳んだ (半透明の重なり合成が変わる場合がある)".into());
+        .push(crate::msg!("main.aggressive_warning"));
     }
   }
   let contexts = collect_contexts(&doc);
@@ -348,7 +358,7 @@ pub(crate) fn run() -> Result<(), String> {
     if stats.structure_removed > 0 {
       stats
         .warnings
-        .push("構造ツリーを落とした (読み上げ情報が消える)".into());
+        .push(crate::msg!("main.structure_removed"));
     }
   }
   if opts.fonts {
@@ -373,22 +383,17 @@ pub(crate) fn run() -> Result<(), String> {
   if let Some(target) = opts.color {
     convert_colors(&mut doc, &contexts, target, opts.mono_threshold, &mut stats);
     if target == ColorTarget::Mono {
-      stats.warnings.push(
-        "白黒2値変換 (--mono) を行った (階調と色が失われ、写真では内容が判別しにくくなる場合がある)"
-          .into(),
-      );
+      stats.warnings.push(crate::msg!("main.mono_converted"));
     } else {
       stats
         .warnings
-        .push(format!("色変換 {target:?} を行った (ICCなしの単純変換)"));
+        .push(crate::msg!("main.color_converted", format!("{target:?}")));
     }
   }
   if opts.flatten {
     let n = flatten_forms(&mut doc, &mut stats);
     if n > 0 {
-      stats.warnings.push(format!(
-        "フォームと注釈の外観を焼き込んだ (入力できなくなる): {n}件"
-      ));
+      stats.warnings.push(crate::msg!("main.flattened", n));
     }
   }
   if opts.strip_annotations {
@@ -396,7 +401,7 @@ pub(crate) fn run() -> Result<(), String> {
     if n > 0 {
       stats
         .warnings
-        .push(format!("注釈とフォームを落とした: {n}件"));
+        .push(crate::msg!("main.annotations_stripped", n));
     }
   }
   if opts.strip_javascript {
@@ -404,7 +409,7 @@ pub(crate) fn run() -> Result<(), String> {
     if n > 0 {
       stats
         .warnings
-        .push(format!("JavaScriptと危険なアクションを落とした: {n}件"));
+        .push(crate::msg!("main.javascript_stripped", n));
     }
   }
   if opts.strip_attachments {
@@ -412,14 +417,14 @@ pub(crate) fn run() -> Result<(), String> {
     if n > 0 {
       stats
         .warnings
-        .push(format!("添付ファイルを落とした: {n}件"));
+        .push(crate::msg!("main.attachments_stripped", n));
     }
   }
   let removed_claims = strip_subset_claims(&mut doc, opts.subset);
   if removed_claims > 0 {
-    stats.warnings.push(format!(
-      "出力側で主張しないサブセット適合宣言 {removed_claims}件を XMP から外した"
-    ));
+    stats
+      .warnings
+      .push(crate::msg!("main.subset_claims_removed", removed_claims));
   }
   if opts.pdfa {
     make_pdfa(&mut doc, &mut stats);
@@ -442,15 +447,15 @@ pub(crate) fn run() -> Result<(), String> {
     add_brotli_extension(&mut doc);
     stats
       .notes
-      .push("BrotliDecodeを使用 (PDF 2.0拡張。Acrobat・PDF.js・PDFium既定では開けない)".into());
+      .push(crate::msg!("main.brotli_used"));
   }
   match opts.subset {
     Some(Subset::PdfX4) => stats
       .notes
-      .push("pdfx-4寄りに整形 (CMYK化。出力インテント等は未検証で適合の保証はない)".into()),
+      .push(crate::msg!("main.pdfx4_shaped")),
     Some(Subset::PdfUa1) => stats
       .notes
-      .push("pdfua-1寄りに整形 (構造ツリー保持。タグ付けの正しさは未検証)".into()),
+      .push(crate::msg!("main.pdfua1_shaped")),
     _ => {}
   }
   stats.objects_pruned = doc.prune_objects().len();
@@ -474,9 +479,9 @@ pub(crate) fn run() -> Result<(), String> {
     .build();
   doc
     .save_with_options(&mut out_bytes, save_opts)
-    .map_err(|e| format!("保存に失敗: {e}"))?;
-  // lopdf は xref ストリームを無圧縮で書くので、後段で畳む。
-  // 線形化した場合は配置が崩れるため触らない。
+    .map_err(|e| crate::msg!("main.save_failed", e))?;
+  // lopdf writes the xref stream uncompressed, so fold it afterward.
+  // Leave linearized output alone; touching it would break the layout.
   if !opts.linearize
     && let Some(compressed) = compress_xref_stream(&out_bytes)
   {
@@ -494,20 +499,20 @@ pub(crate) fn run() -> Result<(), String> {
     },
   ) {
     verify_failed = true;
-    stats.warnings.push(format!(
-      "出力の自己検証に失敗したため入力をそのまま書く: {reason}"
-    ));
+    stats
+      .warnings
+      .push(crate::msg!("main.verify_failed_writing_input", reason));
   }
   let keep_input_for_size =
     !verify_failed && out_bytes.len() >= input_bytes.len() && !opts.allow_larger && !force_write;
   if keep_input_for_size {
     stats
       .warnings
-      .push("縮まなかったため入力をそのまま書く".into());
+      .push(crate::msg!("main.not_smaller_writing_input"));
   }
   if opts.strict && !stats.warnings.is_empty() {
-    return Err(format!(
-      "--strict: 警告があるため中止する\n  {}",
+    return Err(crate::msg!(
+      "main.strict_warnings",
       stats.warnings.join("\n  ")
     ));
   }
@@ -516,21 +521,21 @@ pub(crate) fn run() -> Result<(), String> {
   } else if keep_input_for_size {
     (
       input_bytes.clone(),
-      Some("縮まなかったため入力をそのまま書いた (--allow-larger で強制可)"),
+      Some(crate::msg!("main.not_smaller_kept")),
     )
   } else {
     (out_bytes, None)
   };
   if verify_failed || keep_input_for_size {
-    // 入力をそのまま書く場合、暗号化は外れていない。復号の警告は実態と合わない。
+    // When the input is written unchanged, encryption was not removed, so
+    // the decryption warning would not match reality.
     let before = stats.warnings.len();
-    stats
-      .warnings
-      .retain(|w| !w.contains("暗号化と権限制限が外れる"));
+    stats.warnings.retain(|w| {
+      !crate::i18n::contains_msg(w, "guard.decrypted_with_password")
+        && !crate::i18n::contains_msg(w, "guard.decrypted_empty_password")
+    });
     if stats.warnings.len() != before {
-      stats
-        .notes
-        .push("入力をそのまま書いたため暗号化と権限制限は残る".into());
+      stats.notes.push(crate::msg!("main.encryption_kept_note"));
     }
   }
   write_atomic(&output, &final_bytes)?;
@@ -538,40 +543,44 @@ pub(crate) fn run() -> Result<(), String> {
   let before = (input_bytes.len() as f64).max(1.0);
   let after = final_bytes.len() as f64;
   println!(
-    "{} -> {}: {} -> {} bytes ({:.1}%削減)",
-    opts.input.display(),
-    output.display(),
-    input_bytes.len(),
-    final_bytes.len(),
-    (1.0 - after / before) * 100.0
+    "{}",
+    crate::msg!(
+      "main.result_reduction",
+      opts.input.display(),
+      output.display(),
+      input_bytes.len(),
+      final_bytes.len(),
+      format!("{:.1}", (1.0 - after / before) * 100.0)
+    )
   );
   println!(
-    "  フォント {}件 ({} bytes、単純フォント変換{}件、Type1変換{}件) / 画像 {}件 (うち縮小{}件, {} bytes) / \
-         描画コマンド {}件 ({} bytes) / メタデータ除去 {}件 / \
-         ストリーム再圧縮 {}件 / 不要オブジェクト {}件 / 重複統合 {}件 / Form展開 {}件",
-    stats.fonts_subset,
-    stats.font_bytes_saved,
-    stats.fonts_converted,
-    stats.type1_converted,
-    stats.images_reencoded,
-    stats.images_downscaled,
-    stats.image_bytes_saved,
-    stats.content_streams,
-    stats.content_bytes_saved,
-    stats.metadata_removed,
-    stats.streams_recompressed,
-    stats.objects_pruned,
-    stats.objects_deduped,
-    stats.forms_inlined,
+    "{}",
+    crate::msg!(
+      "main.stats_line",
+      stats.fonts_subset,
+      stats.font_bytes_saved,
+      stats.fonts_converted,
+      stats.type1_converted,
+      stats.images_reencoded,
+      stats.images_downscaled,
+      stats.image_bytes_saved,
+      stats.content_streams,
+      stats.content_bytes_saved,
+      stats.metadata_removed,
+      stats.streams_recompressed,
+      stats.objects_pruned,
+      stats.objects_deduped,
+      stats.forms_inlined
+    )
   );
   for n in &stats.warnings {
-    println!("  警告: {n}");
+    println!("  {}", crate::msg!("main.warning", n));
   }
   for n in &stats.notes {
-    println!("  注記: {n}");
+    println!("  {}", crate::msg!("main.note", n));
   }
   if let Some(n) = note {
-    println!("  注記: {n}");
+    println!("  {}", crate::msg!("main.note", n));
   }
   Ok(())
 }

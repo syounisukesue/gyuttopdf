@@ -1,5 +1,5 @@
-// Type1 フォントプログラムの解析と、Type1→CFF (Type1C) 変換の
-// PDF側の付け替え。CharString 変換は cff.rs 側にある。
+// Parsing of Type1 font programs and the PDF-side rewiring for
+// Type1 to CFF (Type1C) conversion. CharString conversion lives in cff.rs.
 use crate::cff::*;
 use crate::*;
 pub(crate) type Res<T> = Result<T, String>;
@@ -8,7 +8,7 @@ pub(crate) struct Type1Font {
   pub(crate) font_name: String,
   pub(crate) bbox: [f64; 4],
   pub(crate) matrix: [f64; 6],
-  /// 内蔵符号化。None は StandardEncoding。
+  /// Built-in encoding. None means StandardEncoding.
   pub(crate) encoding: Option<HashMap<u8, String>>,
   pub(crate) private: PrivateDict,
   pub(crate) subrs: Vec<Vec<u8>>,
@@ -28,7 +28,7 @@ fn decrypt(data: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
     .skip(skip)
     .collect()
 }
-// PostScript 風の走査。語は名前 (先頭 /)・キーワード・数値文字列。
+// PostScript-style scanning. Words are names (leading /), keywords, and numeric strings.
 struct Cursor<'a>(&'a [u8], usize);
 fn is_delim(b: u8) -> bool {
   b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b)
@@ -65,7 +65,7 @@ impl<'a> Cursor<'a> {
     }
     let word = self.take_while(|b| !is_delim(b));
     if word.is_empty() {
-      // /名前 の / は区切りだが名前の一部として読む
+      // The / of /name is a delimiter but is read as part of the name
       self.1 += 1;
       let rest = self.take_while(|b| !is_delim(b));
       return Some(format!("{}{}", b as char, String::from_utf8_lossy(rest)));
@@ -93,7 +93,7 @@ impl<'a> Cursor<'a> {
     self.word();
     values
   }
-  /// RD / -| の直後にあるバイナリ列。区切りの空白1つを飛ばす。
+  /// Binary data right after RD / -|. Skips one delimiter whitespace.
   fn binary(&mut self, len: usize) -> Option<Vec<u8>> {
     if self.0.get(self.1).is_some_and(|b| b.is_ascii_whitespace()) {
       self.1 += 1;
@@ -106,11 +106,13 @@ impl<'a> Cursor<'a> {
     let len = self
       .number()
       .filter(|n| *n >= 0.0)
-      .ok_or("長さが読めない")? as usize;
+      .ok_or(crate::msg!("type1.length_unreadable"))? as usize;
     if !matches!(self.word().as_deref(), Some("RD" | "-|")) {
-      return Err("RD が見つからない".into());
+      return Err(crate::msg!("type1.rd_not_found"));
     }
-    let raw = self.binary(len).ok_or("CharString が途中で切れている")?;
+    let raw = self
+      .binary(len)
+      .ok_or(crate::msg!("type1.charstring_truncated"))?;
     Ok(if len_iv < 0 {
       raw
     } else {
@@ -127,7 +129,7 @@ pub(crate) fn parse_type1(program: &[u8]) -> Res<Type1Font> {
   let mut sc = Cursor::new(program);
   loop {
     match sc.word().as_deref() {
-      None => return Err("eexec が見つからない".into()),
+      None => return Err(crate::msg!("type1.eexec_not_found")),
       Some("eexec") => break,
       Some("/FontName") => {
         font.font_name = sc
@@ -142,7 +144,7 @@ pub(crate) fn parse_type1(program: &[u8]) -> Res<Type1Font> {
       Some(_) => {}
     }
   }
-  // eexec 部: 区切り空白1つ (CRLF は2つ) の後が暗号文
+  // eexec part: ciphertext follows one delimiter whitespace (two for CRLF)
   let mut start = sc.1;
   if program.get(start).is_some_and(|b| b.is_ascii_whitespace()) {
     start += 1;
@@ -155,7 +157,7 @@ pub(crate) fn parse_type1(program: &[u8]) -> Res<Type1Font> {
   let plain = if plain.windows(8).any(|w| w == b"/Private") {
     plain
   } else {
-    // 16進形式の eexec
+    // Hexadecimal eexec
     let hex: Vec<u8> = encrypted
       .iter()
       .filter(|b| b.is_ascii_hexdigit())
@@ -169,7 +171,7 @@ pub(crate) fn parse_type1(program: &[u8]) -> Res<Type1Font> {
   };
   parse_encrypted(&plain, &mut font)?;
   if !font.charstrings.contains_key(".notdef") {
-    return Err("CharStrings か .notdef が読めない".into());
+    return Err(crate::msg!("type1.charstrings_unreadable"));
   }
   Ok(font)
 }
@@ -226,12 +228,16 @@ fn parse_encrypted(plain: &[u8], font: &mut Type1Font) -> Res<()> {
         font.private.0.push((vec![12, 14], vec![1.0]));
       }
       "/Subrs" => {
-        let count = sc.number().ok_or("/Subrs の個数が読めない")? as usize;
+        let count = sc
+          .number()
+          .ok_or(crate::msg!("type1.subrs_count_unreadable"))? as usize;
         sc.word(); // array
         font.subrs = vec![Vec::new(); count];
         while sc.peek_word().as_deref() == Some("dup") {
           sc.word();
-          let idx = sc.number().ok_or("Subrs の添字が読めない")? as usize;
+          let idx = sc
+            .number()
+            .ok_or(crate::msg!("type1.subrs_index_unreadable"))? as usize;
           let cs = sc.read_rd(len_iv)?;
           if idx >= font.subrs.len() {
             font.subrs.resize(idx + 1, Vec::new());
@@ -241,7 +247,7 @@ fn parse_encrypted(plain: &[u8], font: &mut Type1Font) -> Res<()> {
         }
       }
       "/CharStrings" => {
-        sc.word(); // 個数
+        sc.word(); // count
         sc.word(); // dict
         while !matches!(sc.peek_word().as_deref(), Some("begin") | None)
           && !sc.peek_word().is_some_and(|w| w.starts_with('/'))
@@ -269,7 +275,7 @@ fn parse_encrypted(plain: &[u8], font: &mut Type1Font) -> Res<()> {
   }
   Ok(())
 }
-/// 初期ステム集合。パス開始後のステム (ヒント置換) は落とす。
+/// Initial stem set. Stems after the path starts (hint replacement) are dropped.
 #[derive(Default)]
 pub(crate) struct StemHints([Vec<(f64, f64)>; 2]);
 impl StemHints {
@@ -310,7 +316,7 @@ fn name_for_unicode(t1: &Type1Font, uni: u32) -> Option<String> {
     .cloned()
 }
 fn code_to_name(doc: &Document, font: &Dictionary, t1: &Type1Font, code: u8) -> Res<String> {
-  let unknown = || format!("コード {code} のグリフ名が不明");
+  let unknown = || crate::msg!("type1.glyph_name_unknown", code);
   let builtin = || match &t1.encoding {
     Some(names) => names.get(&code).cloned(),
     None => Some(crate::glyph_names::standard_name(code).to_string()),
@@ -323,10 +329,10 @@ fn code_to_name(doc: &Document, font: &Dictionary, t1: &Type1Font, code: u8) -> 
       SimpleEncoding::Table(f) => f(code)
         .and_then(|uni| name_for_unicode(t1, uni))
         .ok_or_else(unknown),
-      SimpleEncoding::Differences(..) => Err("対応していない BaseEncoding".into()),
+      SimpleEncoding::Differences(..) => Err(crate::msg!("type1.unsupported_base_encoding")),
     }
   };
-  let enc = simple_encoding(doc, font).ok_or("対応していない Encoding")?;
+  let enc = simple_encoding(doc, font).ok_or(crate::msg!("type1.unsupported_encoding"))?;
   match &enc {
     SimpleEncoding::Differences(base, diffs) => {
       if let Some(name) = diffs.get(&code) {
@@ -351,21 +357,21 @@ fn convert_group(
     .objects
     .get(&fontfile_id)
     .and_then(|o| o.as_stream().ok())
-    .ok_or("FontFile が読めない")?;
+    .ok_or(crate::msg!("type1.fontfile_unreadable"))?;
   let raw_len = stream.content.len();
   let program = stream
     .decompressed_content_with_limit(MAX_STREAM_DECOMPRESSED_BYTES)
-    .map_err(|_| "FontFile を解凍できない")?;
+    .map_err(|_| crate::msg!("type1.fontfile_decompress_failed"))?;
   let t1 = parse_type1(&program)?;
-  // 使用コード→グリフ名。同じ名前が複数コードにあってもコードごとに
-  // グリフを置く (Encoding 形式0の制約)。
+  // Used code -> glyph name. Even if one name serves several codes, a glyph
+  // is placed per code (a constraint of Encoding format 0).
   let mut entries: Vec<(u8, String)> = Vec::new();
   for target in targets {
     let font = doc
       .objects
       .get(&target.0)
       .and_then(dict_of)
-      .ok_or("フォント辞書が読めない")?
+      .ok_or(crate::msg!("type1.font_dict_unreadable"))?
       .clone();
     for code in used_codes.get(&target.0).cloned().unwrap_or_default() {
       let name = code_to_name(doc, &font, &t1, code)?;
@@ -375,7 +381,7 @@ fn convert_group(
     }
   }
   if entries.is_empty() {
-    return Err("使用コードが空".into());
+    return Err(crate::msg!("type1.no_used_codes"));
   }
   entries.sort();
   let notdef = interpret_glyph(&t1, ".notdef")?;
@@ -394,7 +400,7 @@ fn convert_group(
     }
     glyphs.push((name.clone(), Some(*code), g.0, g.2));
   }
-  // seac の部品グリフ。コードは未使用のものから割り当てる。
+  // seac component glyphs. Codes are assigned from the unused ones.
   let used: BTreeSet<u8> = entries.iter().map(|(c, _)| *c).collect();
   let mut spare = (0u8..=255).filter(|c| !used.contains(c));
   for name in extra_names {
@@ -414,11 +420,7 @@ fn convert_group(
   let cff = build_cff(&(name, t1.bbox, t1.matrix, t1.private.clone(), glyphs));
   let compressed = flate(&cff);
   if compressed.len() >= raw_len {
-    return Err(format!(
-      "変換後が小さくならない ({} -> {})",
-      raw_len,
-      compressed.len()
-    ));
+    return Err(crate::msg!("type1.not_smaller", raw_len, compressed.len()));
   }
   let mut dict = Dictionary::new();
   dict.set("Subtype", Object::Name(b"Type1C".to_vec()));
@@ -485,9 +487,10 @@ pub(crate) fn convert_type1_fonts(
       |(fid, targets)| match convert_group(doc, *fid, targets, used_codes, stats) {
         Ok(n) => Some(n),
         Err(reason) => {
-          stats.notes.push(format!(
-            "Type1→CFF変換を見送った ({}): {reason}",
-            targets[0].2
+          stats.notes.push(crate::msg!(
+            "type1.conversion_skipped",
+            targets[0].2,
+            reason
           ));
           None
         }

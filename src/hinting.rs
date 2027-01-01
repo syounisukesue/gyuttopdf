@@ -1,12 +1,12 @@
 use crate::*;
 
-// TrueType ヒンティングの除去。
+// TrueType hinting removal.
 //
-// 日本語の Windows 系フォント (游ゴシック、MSゴシック等) は
-// グリフごとの命令が大きく、サブセット後も容量を占める。
-// 低解像度表示でのグリッドフィットが目的で、印刷や高解像度表示では
-// ほぼ効かない。落とすと小さい文字が細く灰色に寄ることがあるため、
-// 明示指定の場合だけ行う。
+// Japanese Windows fonts (Yu Gothic, MS Gothic, and the like) carry
+// large per-glyph instructions that still take space after subsetting.
+// They exist for grid fitting at low resolutions and barely matter for
+// printing or high-resolution display. Dropping them can make small text
+// look thinner and grayer, so this runs only when explicitly requested.
 
 const DROP_TABLES: &[&[u8; 4]] = &[
   b"fpgm", b"prep", b"cvt ", b"gasp", b"VDMX", b"hdmx", b"LTSH",
@@ -26,7 +26,7 @@ fn table_checksum(data: &[u8]) -> u32 {
   sum
 }
 
-/// グリフ命令を取り除いた glyf テーブルを作る。
+/// Build a glyf table with glyph instructions removed.
 fn strip_glyph_instructions(glyf: &[u8], loca: &[u32]) -> Option<Vec<u8>> {
   let mut out: Vec<u8> = Vec::with_capacity(glyf.len());
   let mut new_loca: Vec<u32> = Vec::with_capacity(loca.len());
@@ -34,7 +34,7 @@ fn strip_glyph_instructions(glyf: &[u8], loca: &[u32]) -> Option<Vec<u8>> {
     new_loca.push(out.len() as u32);
     let (start, end) = (pair[0] as usize, pair[1] as usize);
     if start >= end {
-      continue; // 空グリフ
+      continue; // empty glyph
     }
     let glyph = glyf.get(start..end)?;
     let stripped = strip_one_glyph(glyph)?;
@@ -44,9 +44,9 @@ fn strip_glyph_instructions(glyf: &[u8], loca: &[u32]) -> Option<Vec<u8>> {
     }
   }
   new_loca.push(out.len() as u32);
-  // loca は呼び出し側で書き直すため、ここでは glyf と一緒に返す代わりに
-  // 末尾へ付けず、別関数で取得する形にはしない。代わりに out の後ろに
-  // loca を連結して返す (呼び出し側で分離する)。
+  // The caller rewrites loca, so instead of returning it alongside glyf
+  // or fetching it through a separate function, it is appended after out
+  // and returned concatenated (the caller splits it off).
   let loca_bytes: Vec<u8> = new_loca.iter().flat_map(|v| v.to_be_bytes()).collect();
   out.extend_from_slice(&loca_bytes);
   Some(out)
@@ -58,7 +58,7 @@ fn strip_one_glyph(glyph: &[u8]) -> Option<Vec<u8>> {
   }
   let contours = i16::from_be_bytes([glyph[0], glyph[1]]);
   if contours >= 0 {
-    // 単純グリフ: 終点配列の後に命令長と命令が来る
+    // Simple glyph: instruction length and instructions follow the end-point array
     let ins_len_off = 10 + contours as usize * 2;
     let ins_len = be16(glyph, ins_len_off)? as usize;
     if ins_len == 0 {
@@ -70,13 +70,13 @@ fn strip_one_glyph(glyph: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(glyph.get(ins_len_off + 2 + ins_len..)?);
     Some(out)
   } else {
-    // 複合グリフ: 部品をたどり、命令があれば落とす
+    // Composite glyph: walk the components and drop instructions if present
     let mut pos = 10;
     let mut has_instructions = false;
     loop {
       let flags = be16(glyph, pos)?;
       pos += 4; // flags + glyphIndex
-      pos += if flags & 0x0001 != 0 { 4 } else { 2 }; // 引数
+      pos += if flags & 0x0001 != 0 { 4 } else { 2 }; // arguments
       if flags & 0x0008 != 0 {
         pos += 2; // scale
       } else if flags & 0x0040 != 0 {
@@ -102,8 +102,8 @@ fn strip_one_glyph(glyph: &[u8]) -> Option<Vec<u8>> {
   }
 }
 
-/// ヒンティング関連テーブルとグリフ命令を落としたフォントを作る。
-/// TrueType (glyf) 以外は None。
+/// Build a font with hinting-related tables and glyph instructions dropped.
+/// None for anything but TrueType (glyf).
 pub(crate) fn strip_hinting(font: &[u8]) -> Option<Vec<u8>> {
   if font.get(0..4) != Some(b"\x00\x01\x00\x00".as_slice())
     && font.get(0..4) != Some(b"true".as_slice())
@@ -153,7 +153,7 @@ pub(crate) fn strip_hinting(font: &[u8]) -> Option<Vec<u8>> {
   let (new_glyf, new_loca) = combined.split_at(combined.len() - loca_len);
   tables.push((*b"glyf", new_glyf.to_vec()));
   tables.push((*b"loca", new_loca.to_vec()));
-  // head の indexToLocFormat を long (1) に、checkSumAdjustment は後で入れる
+  // Set head indexToLocFormat to long (1); checkSumAdjustment is filled in later
   for (tag, data) in tables.iter_mut() {
     if tag == b"head" && data.len() >= 54 {
       data[50] = 0;
@@ -168,7 +168,7 @@ pub(crate) fn strip_hinting(font: &[u8]) -> Option<Vec<u8>> {
   }
   tables.sort_by_key(|(tag, _)| *tag);
 
-  // オフセットテーブルとテーブルレコードを組み立てる
+  // Assemble the offset table and table records
   let n = tables.len();
   let search_range = 16 * (1usize << (usize::BITS - n.leading_zeros() - 1));
   let entry_selector = (usize::BITS - n.leading_zeros() - 1) as u16;
@@ -197,7 +197,7 @@ pub(crate) fn strip_hinting(font: &[u8]) -> Option<Vec<u8>> {
     out[rec + 8..rec + 12].copy_from_slice(&(*offset as u32).to_be_bytes());
     out[rec + 12..rec + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
   }
-  // head の checkSumAdjustment: 全体のチェックサムが 0xB1B0AFBA になる値
+  // head checkSumAdjustment: the value that makes the whole-font checksum 0xB1B0AFBA
   let total = table_checksum(&out);
   let adjustment = 0xB1B0_AFBAu32.wrapping_sub(total);
   for (i, (tag, _)) in tables.iter().enumerate() {

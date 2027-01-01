@@ -1,0 +1,15 @@
+pub(super) const ENTRIES: &[(&str, &str, &str)] = &[
+  ("best.predicted", "解析の予測: {0} (候補を絞って試行する。--best=all で5候補すべて)", "analysis prediction: {0} (trying a narrowed set of candidates; --best=all tries all 5)"),
+  ("best.cannot_spawn_self", "自分自身を起動できない: {0}", "cannot start the current executable: {0}"),
+  ("best.gs_trial_skipped", "gs試行はスキップした (gs が見つからないか失敗した)", "skipped the gs trial (gs not found or failed)"),
+  ("best.no_trial_succeeded", "どの試行も成功しなかった", "no trial succeeded"),
+  ("best.trial_results", "試行結果 (入力 {0} bytes):", "trial results (input {0} bytes):"),
+  ("best.trial_line", "  gyuttopdf {0}: {1} bytes ({2}%削減)", "  gyuttopdf {0}: {1} bytes ({2}% reduction)"),
+  ("best.cannot_read_trial", "試行結果を読めない: {0}", "cannot read the trial result: {0}"),
+  ("best.adopted", "  採用: gyuttopdf {0} ({1} bytes) -> {2}", "  adopted: gyuttopdf {0} ({1} bytes) -> {2}"),
+  ("best.gs_warning", "gs の再蒸留を含むため構造ツリー・レイヤー・注釈の一部は失われる", "includes gs redistillation, so the structure tree, layers, and some annotations are lost"),
+  ("best.strong_warning", "strong は構造ツリーとヒンティングを落とす", "strong drops the structure tree and hinting"),
+  ("best.stage_failed", "組み合わせの段 {0} が失敗した", "chain stage {0} failed"),
+  ("best.stage_line", "  段{0}: {1} -> {2} bytes", "  stage {0}: {1} -> {2} bytes"),
+  ("best.cannot_read_result", "結果を読めない: {0}", "cannot read the result: {0}"),
+];

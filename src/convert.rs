@@ -1,8 +1,8 @@
 use crate::*;
 
-// ---------- 入力の版とサブセット主張の検出、変換時の警告 ----------
+// ---------- Input version and subset claim detection, conversion warnings ----------
 
-/// 入力ヘッダの版と、XMP にあるサブセット適合の主張を返す。
+/// Return the input header version and the subset conformance claims in XMP.
 pub(crate) fn detect_input(doc: &Document, bytes: &[u8]) -> (String, Vec<String>) {
   let version = bytes
     .get(5..8)
@@ -32,7 +32,8 @@ fn metadata_text(doc: &Document) -> Option<String> {
   Some(String::from_utf8_lossy(&plain).to_string())
 }
 
-/// 出力側で主張しないサブセットの適合宣言を XMP から外す。外した件数を返す。
+/// Remove subset conformance declarations from XMP that the output does not
+/// claim. Returns how many were removed.
 pub(crate) fn strip_subset_claims(doc: &mut Document, keep: Option<Subset>) -> usize {
   let Some(catalog_id) = doc
     .trailer
@@ -72,7 +73,7 @@ pub(crate) fn strip_subset_claims(doc: &mut Document, keep: Option<Subset>) -> u
     if keep == Some(subset) || !text.contains(prefix) {
       continue;
     }
-    // 属性形式と要素形式の両方を落とす
+    // Drop both the attribute form and the element form.
     text = remove_xmp_entries(&text, prefix);
     removed += 1;
   }
@@ -91,11 +92,11 @@ fn remove_xmp_entries(text: &str, prefix: &str) -> String {
   let mut out = String::with_capacity(text.len());
   let mut rest = text;
   while let Some(pos) = rest.find(prefix) {
-    // 属性形式: pdfaid:part="2" または要素形式: <pdfaid:part>2</pdfaid:part>
+    // Attribute form: pdfaid:part="2", or element form: <pdfaid:part>2</pdfaid:part>
     let before = &rest[..pos];
     let after = &rest[pos..];
     if let Some(stripped) = before.strip_suffix('<') {
-      // 要素形式
+      // Element form
       let close = format!("</{}", &after[..after.find('>').unwrap_or(0)]);
       if let Some(end) = after.find(&close) {
         let end = end + close.len() + 1;
@@ -115,7 +116,7 @@ fn remove_xmp_entries(text: &str, prefix: &str) -> String {
         continue;
       }
     }
-    // 形が分からないものはそのまま残して先へ進む
+    // Leave unrecognized shapes as they are and move on.
     out.push_str(&rest[..pos + prefix.len()]);
     rest = &rest[pos + prefix.len()..];
   }
@@ -123,7 +124,7 @@ fn remove_xmp_entries(text: &str, prefix: &str) -> String {
   out
 }
 
-/// BrotliDecode の入力ストリームを Flate へ戻す。戻した件数を返す。
+/// Convert BrotliDecode input streams back to Flate. Returns how many.
 pub(crate) fn decode_brotli_input(doc: &mut Document) -> usize {
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
   let mut done = 0;
@@ -158,7 +159,7 @@ pub(crate) fn decode_brotli_input(doc: &mut Document) -> usize {
   done
 }
 
-/// 指定した PDF 版で使えない機能が残っていないか調べ、警告文を返す。
+/// Check for features unusable at the given PDF version; return warnings.
 pub(crate) fn audit_version(doc: &Document, compat: &str) -> Vec<String> {
   let mut warnings = Vec::new();
   let has = |name: &[u8]| {
@@ -169,19 +170,15 @@ pub(crate) fn audit_version(doc: &Document, compat: &str) -> Vec<String> {
   };
   let below = |v: &str| compat < v;
   if below("1.5") && has(b"JPXDecode") {
-    warnings.push(format!(
-      "JPEG 2000 (JPXDecode) は PDF 1.5 以降の機能だが --compat {compat} のまま残した"
-    ));
+    warnings.push(crate::msg!("convert.jpx_compat", compat));
   }
   if below("1.4") && has(b"JBIG2Decode") {
-    warnings.push(format!(
-      "JBIG2 は PDF 1.4 以降の機能だが --compat {compat} のまま残した"
-    ));
+    warnings.push(crate::msg!("convert.jbig2_compat", compat));
   }
   warnings
 }
 
-/// 出力先と同じフォルダにプロセス固有の一時ファイルパスを作る。
+/// Build a process-specific temporary file path in the output folder.
 pub(crate) fn default_output(input: &std::path::Path) -> std::path::PathBuf {
   let stem = input.file_stem().unwrap_or_default().to_string_lossy();
   input.with_file_name(format!("{stem}.gyutto.pdf"))
@@ -199,8 +196,8 @@ pub(crate) fn temp_output_path(output: &std::path::Path) -> std::path::PathBuf {
   output.with_file_name(format!("{name}.{}.tmp", std::process::id()))
 }
 
-/// Ghostscript が見つかるかどうかを、起動せずに確認する。
-/// --analyze の判断材料用で、見つかったパスと出所コードを返す。
+/// Check whether Ghostscript can be found, without starting it.
+/// For --analyze; returns the found path and a source code.
 pub(crate) fn ghostscript_status() -> (bool, Option<String>, &'static str) {
   if let Some(p) = std::env::var_os("GYUTTOPDF_GS") {
     let path = std::path::PathBuf::from(&p);
@@ -228,7 +225,8 @@ pub(crate) fn ghostscript_status() -> (bool, Option<String>, &'static str) {
   (false, None, "not_found")
 }
 
-/// 一時ファイルへ書き込んで sync_all 後に原子的リネームする。失敗時は一時ファイルを消す。
+/// Write to a temporary file, sync_all, then rename atomically. On failure,
+/// remove the temporary file.
 pub(crate) fn write_atomic(output: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
   let tmp = temp_output_path(output);
   let result = (|| -> std::io::Result<()> {
@@ -240,16 +238,17 @@ pub(crate) fn write_atomic(output: &std::path::Path, bytes: &[u8]) -> Result<(),
   })();
   if let Err(e) = result {
     let _ = std::fs::remove_file(&tmp);
-    return Err(format!("{} を書けない: {e}", output.display()));
+    return Err(crate::msg!("main.cannot_write", output.display(), e));
   }
   Ok(())
 }
 
-/// インストール済み Ghostscript へ渡して再蒸留する。
-/// gs 本体は同梱せず、外部プログラムとして呼ぶだけである。
+/// Hand the file to the installed Ghostscript for redistillation.
+/// gs itself is not bundled; it is only called as an external program.
 pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), String> {
-  // Scoop は gswin64c への別名として gs のシムを作る。公式インストーラーでは
-  // gswin64c が PATH に入ることが多いため、Windows では候補を順に試す。
+  // Scoop creates a gs shim as an alias for gswin64c. With the official
+  // installer, gswin64c is often on PATH, so try the candidates in order on
+  // Windows.
   let candidates: Vec<std::path::PathBuf> = match opts
     .gs_path
     .clone()
@@ -285,9 +284,7 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
     Some(ColorTarget::Cmyk) => gs_args.push("-sColorConversionStrategy=CMYK".into()),
     Some(ColorTarget::Rgb) => gs_args.push("-sColorConversionStrategy=RGB".into()),
     Some(ColorTarget::Mono) => {
-      return Err(
-        "--mono は Ghostscript の色変換へ翻訳できないため --via-gs と併用できない".into(),
-      );
+      return Err(crate::msg!("cli.mono_via_gs_conflict"));
     }
     None => {}
   }
@@ -324,9 +321,10 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
         } else {
           format!(": {detail}")
         };
-        return Err(format!(
-          "gs が失敗した (終了コード {:?}){suffix}",
-          out.status.code()
+        return Err(crate::msg!(
+          "convert.gs_failed",
+          format!("{:?}", out.status.code()),
+          suffix
         ));
       }
       Ok(_) => return Ok(()),
@@ -334,10 +332,7 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
         last_not_found = Some(e);
       }
       Err(e) => {
-        return Err(format!(
-          "gs を起動できない ({}。--gs-path か環境変数GYUTTOPDF_GSで指定する): {e}",
-          gs.display()
-        ));
+        return Err(crate::msg!("convert.gs_cannot_start", gs.display(), e));
       }
     }
   }
@@ -347,10 +342,8 @@ pub(crate) fn run_via_gs(opts: &Opts, output: &std::path::Path) -> Result<(), St
     .collect::<Vec<_>>()
     .join(" / ");
   match last_not_found {
-    Some(e) => Err(format!(
-      "gs が見つからない ({tried}。--gs-path か環境変数GYUTTOPDF_GSで指定する): {e}"
-    )),
-    None => Err("gs の候補がない".into()),
+    Some(e) => Err(crate::msg!("convert.gs_not_found", tried, e)),
+    None => Err(crate::msg!("convert.gs_no_candidate")),
   }
 }
 

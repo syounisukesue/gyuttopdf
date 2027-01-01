@@ -1,9 +1,9 @@
 use crate::*;
 
-// Lab 色空間の sRGB 変換、シェーディング辞書の単色/補間色変換、
-// および Type3 フォントの未使用 CharProcs 削除。
+// Lab color space conversion to sRGB, solid/interpolated color conversion in shading dictionaries,
+// and removal of unused Type3 font CharProcs.
 
-/// CIE Lab (L in [0,100], a/b in Range) を 8bit sRGB へ変換する。
+/// Convert CIE Lab (L in [0,100], a/b in Range) to 8-bit sRGB.
 pub(crate) fn lab_to_srgb_u8(l: f64, a: f64, b: f64, wp: [f64; 3]) -> [u8; 3] {
   let fy = (l + 16.0) / 116.0;
   let fx = fy + a / 500.0;
@@ -120,7 +120,7 @@ fn convert_func2(
   true
 }
 
-/// シェーディング辞書 (FunctionType 2 の線形/指数補間) の色を変換する。
+/// Convert colors in shading dictionaries (FunctionType 2 linear/exponential interpolation).
 pub(crate) fn convert_shadings(doc: &mut Document, target: ColorTarget, mono_threshold: f64) {
   let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
   for id in ids {
@@ -183,7 +183,7 @@ pub(crate) fn convert_shadings(doc: &mut Document, target: ColorTarget, mono_thr
   }
 }
 
-/// Type3 フォントの未使用 CharProcs エントリを削除する。
+/// Remove unused CharProcs entries from Type3 fonts.
 pub(crate) fn prune_unused_type3_charprocs(
   doc: &mut Document,
   contexts: &[Context],
@@ -297,9 +297,9 @@ pub(crate) fn prune_unused_type3_charprocs(
     }
   }
   if removed > 0 {
-    stats.notes.push(format!(
-      "Type3 フォントの未使用 CharProcs {removed}件を除去した"
-    ));
+    stats
+      .notes
+      .push(crate::msg!("color_extra.type3_charprocs_removed", removed));
   }
   removed
 }

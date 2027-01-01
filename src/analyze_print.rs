@@ -16,7 +16,44 @@ pub(crate) struct StreamBreakdown {
 }
 
 #[derive(Serialize)]
+pub(crate) struct GhostscriptStatus {
+  pub(crate) available: bool,
+  pub(crate) path: Option<String>,
+  // environment / path / not_found。言語で変えないコード
+  pub(crate) source: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ResourcePruning {
+  pub(crate) eligible_pages: usize,
+  pub(crate) skipped_pages: usize,
+  // 理由コード別のページ数。コードは言語で変えない
+  pub(crate) skip_reasons: BTreeMap<String, usize>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct VerificationBaseline {
+  pub(crate) pages: usize,
+  pub(crate) text_pages: usize,
+  pub(crate) annotation_counts: BTreeMap<String, usize>,
+  pub(crate) form_fields: usize,
+  pub(crate) image_draws: usize,
+  pub(crate) outline_destinations: usize,
+  pub(crate) has_parent_tree: bool,
+  pub(crate) dangling_references: usize,
+}
+
+#[derive(Serialize)]
 pub(crate) struct AnalyzeReport {
+  // JSON の形の版。キーは言語で変えない
+  pub(crate) schema_version: u32,
+  pub(crate) tool_version: String,
+  pub(crate) encrypted: bool,
+  pub(crate) ghostscript: GhostscriptStatus,
+  pub(crate) resource_pruning: ResourcePruning,
+  pub(crate) verification_baseline: VerificationBaseline,
+  // 制約のコード。constraints の日本語表示と対応する
+  pub(crate) constraint_codes: Vec<String>,
   pub(crate) input: String,
   pub(crate) total_bytes: usize,
   pub(crate) pdf_version: String,
@@ -150,6 +187,37 @@ pub(crate) fn print_report(r: &AnalyzeReport, as_json: bool) {
       r.hinting_fonts, r.duplicate_stream_bytes, r.uncompressed_stream_bytes, r.embedded_bytes
     );
   }
+  println!(
+    "Ghostscript: {}",
+    if r.ghostscript.available {
+      format!(
+        "あり ({})",
+        r.ghostscript.path.as_deref().unwrap_or("?")
+      )
+    } else {
+      "なし (--via-gs と --best の gs 候補は使えない)".into()
+    }
+  );
+  if r.resource_pruning.skipped_pages > 0 {
+    let items: Vec<String> = r
+      .resource_pruning
+      .skip_reasons
+      .iter()
+      .map(|(k, v)| format!("{k}={v}ページ"))
+      .collect();
+    println!(
+      "未使用リソース剪定: 対象{}ページ、見送り{}ページ ({})",
+      r.resource_pruning.eligible_pages,
+      r.resource_pruning.skipped_pages,
+      items.join("、")
+    );
+  }
+  println!(
+    "自己検証の基準: テキスト{}ページ、画像描画{}回、切れた参照{}件",
+    r.verification_baseline.text_pages,
+    r.verification_baseline.image_draws,
+    r.verification_baseline.dangling_references
+  );
   println!("診断と推奨:");
   for reason in &r.reasons {
     println!("  {reason}");

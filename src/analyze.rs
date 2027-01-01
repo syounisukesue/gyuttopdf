@@ -1,7 +1,9 @@
 // --analyze: 書き換えずに構造を読み、容量内訳と推奨手段を出す。
 // --json 指定時は同じ項目を機械可読なJSONで標準出力へ出す。
 use crate::analyze_metrics::collect_detailed_metrics;
-use crate::analyze_print::{AnalyzeReport, StreamBreakdown};
+use crate::analyze_print::{
+  AnalyzeReport, GhostscriptStatus, ResourcePruning, StreamBreakdown, VerificationBaseline,
+};
 use crate::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -342,29 +344,35 @@ fn build_report(
   total: usize,
   version: &str,
   claims: &[String],
+  encrypted: bool,
 ) -> AnalyzeReport {
   let p = collect(doc, total);
   let detailed = collect_detailed_metrics(doc);
   let mut constraints = Vec::new();
-  for (flag, label) in [
-    (p.has_signature, "署名あり"),
-    (p.has_acroform, "AcroFormあり"),
-    (p.has_structure, "構造ツリーあり"),
-    (p.has_javascript, "JavaScriptあり"),
-    (p.has_attachments, "添付あり"),
-    (p.has_piece_info, "PieceInfoあり"),
-    (p.has_layers, "レイヤーあり"),
-    (p.transparency_groups > 0, "透明度グループあり"),
+  let mut constraint_codes = Vec::new();
+  for (flag, label, code) in [
+    (p.has_signature, "署名あり", "signature"),
+    (p.has_acroform, "AcroFormあり", "acroform"),
+    (p.has_structure, "構造ツリーあり", "structure_tree"),
+    (p.has_javascript, "JavaScriptあり", "javascript"),
+    (p.has_attachments, "添付あり", "attachments"),
+    (p.has_piece_info, "PieceInfoあり", "piece_info"),
+    (p.has_layers, "レイヤーあり", "layers"),
+    (p.transparency_groups > 0, "透明度グループあり", "transparency_groups"),
+    (encrypted, "暗号化あり", "encrypted"),
   ] {
     if flag {
       constraints.push(label.to_string());
+      constraint_codes.push(code.to_string());
     }
   }
   if p.annots > 0 {
     constraints.push(format!("注釈{}件", p.annots));
+    constraint_codes.push("annotations".into());
   }
   if !claims.is_empty() {
     constraints.push(format!("適合宣言あり ({})", claims.join("/")));
+    constraint_codes.push("conformance_claims".into());
   }
   let mut reasons = Vec::new();
   let mut preset = "standard";
@@ -434,7 +442,43 @@ fn build_report(
   }
   let (predicted, basis) = predict_from_profile(&p);
   let nonstream = p.total.saturating_sub(stream_total(&p));
+  let (gs_available, gs_path, gs_source) = ghostscript_status();
+  let (eligible_pages, skip_reasons) = crate::prune_resources::assess_resource_pruning(doc);
+  let skipped_pages: usize = skip_reasons.values().sum();
+  let snapshot = capture_snapshot(doc);
   AnalyzeReport {
+    schema_version: 1,
+    tool_version: env!("CARGO_PKG_VERSION").into(),
+    encrypted,
+    ghostscript: GhostscriptStatus {
+      available: gs_available,
+      path: gs_path,
+      source: gs_source.into(),
+    },
+    resource_pruning: ResourcePruning {
+      eligible_pages,
+      skipped_pages,
+      skip_reasons,
+    },
+    verification_baseline: VerificationBaseline {
+      pages: snapshot.page_count,
+      text_pages: snapshot
+        .page_texts
+        .iter()
+        .filter(|t| t.as_ref().is_some_and(|t| !t.is_empty()))
+        .count(),
+      annotation_counts: snapshot
+        .annot_counts
+        .iter()
+        .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), *v))
+        .collect(),
+      form_fields: snapshot.form_fields.len(),
+      image_draws: snapshot.image_refs,
+      outline_destinations: snapshot.outline_dests,
+      has_parent_tree: snapshot.has_parent_tree,
+      dangling_references: snapshot.dangling_refs,
+    },
+    constraint_codes,
     input: input.display().to_string(),
     total_bytes: p.total,
     pdf_version: if version.is_empty() {
@@ -485,9 +529,10 @@ pub(crate) fn analyze(
   total: usize,
   version: &str,
   claims: &[String],
+  encrypted: bool,
   as_json: bool,
 ) {
-  let r = build_report(doc, input, total, version, claims);
+  let r = build_report(doc, input, total, version, claims, encrypted);
   crate::analyze_print::print_report(&r, as_json);
 }
 #[cfg(test)]
@@ -525,9 +570,11 @@ mod tests {
     doc.trailer.set("Root", Object::Reference(catalog_id));
     assert_eq!(predict(&doc, 1024), PredictedBest::StrongThenGs);
 
-    let report = build_report(&doc, std::path::Path::new("sample.pdf"), 1024, "1.7", &[]);
+    let report = build_report(&doc, std::path::Path::new("sample.pdf"), 1024, "1.7", &[], false);
     assert!(report.redundant_state.ops >= 4);
     let json = serde_json::to_string(&report).unwrap();
     assert!(json.contains("\"skipped_reasons\"") && json.contains("\"image_metrics\""));
+    assert!(json.contains("\"schema_version\"") && json.contains("\"ghostscript\""));
+    assert!(json.contains("\"resource_pruning\"") && json.contains("\"verification_baseline\""));
   }
 }

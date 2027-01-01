@@ -259,11 +259,11 @@ pub(crate) struct InputSnapshot {
   pub(crate) page_texts: Vec<Option<String>>,
   pub(crate) dangling_refs: usize,
   pub(crate) has_signature: bool,
-  annot_counts: BTreeMap<Vec<u8>, usize>,
-  form_fields: Vec<(String, String)>,
-  image_refs: usize,
-  outline_dests: usize,
-  has_parent_tree: bool,
+  pub(crate) annot_counts: BTreeMap<Vec<u8>, usize>,
+  pub(crate) form_fields: Vec<(String, String)>,
+  pub(crate) image_refs: usize,
+  pub(crate) outline_dests: usize,
+  pub(crate) has_parent_tree: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -343,9 +343,14 @@ fn form_fields(doc: &Document) -> Vec<(String, String)> {
   out
 }
 
+// 画像の描画回数を数える。資源エントリ数を数えると、未使用画像の
+// 剪定、共有資源の統合、同一オブジェクト統合で正当に減って誤判定する。
+// Do 演算子で画像名を引く回数なら、資源の持ち方の変化に左右されない。
+// 名前が画像かどうかは文書全体の XObject エントリで判定する。
+// 同名で種類が違う資源がある場合は多めに数えるが、入力と出力で
+// 同じ基準になる。インライン画像も描画として数える。
 fn image_refs(doc: &Document) -> usize {
-  // 同一画像の統合でオブジェクト数は減るため、資源からの参照数を数える
-  let mut count = 0;
+  let mut image_names: HashSet<Vec<u8>> = HashSet::new();
   for obj in doc.objects.values() {
     let Some(d) = dict_of(obj) else { continue };
     let Some(res) = get(doc, d, b"Resources").and_then(dict_of) else {
@@ -354,13 +359,64 @@ fn image_refs(doc: &Document) -> usize {
     let Some(xobj) = get(doc, res, b"XObject").and_then(dict_of) else {
       continue;
     };
-    for (_, v) in xobj.iter() {
+    for (name, v) in xobj.iter() {
       if let Some((_, resolved)) = deref(doc, v)
         && let Ok(stream) = resolved.as_stream()
         && stream.dict.get(b"Subtype").ok().and_then(|n| n.as_name().ok())
           == Some(b"Image".as_slice())
       {
-        count += 1;
+        image_names.insert(name.clone());
+      }
+    }
+  }
+  // ページ、Form、パターン、Type3 の内容流に加え、Subtype の無い
+  // 注釈外観ストリームも対象にする
+  let mut stream_ids: Vec<ObjectId> = collect_contexts(doc)
+    .iter()
+    .map(|c| c.stream_id)
+    .collect();
+  for (_, page_id) in doc.get_pages() {
+    let Some(page) = doc.objects.get(&page_id).and_then(dict_of) else {
+      continue;
+    };
+    let Some(annots) = get(doc, page, b"Annots").and_then(|o| o.as_array().ok()) else {
+      continue;
+    };
+    for annot in annots {
+      let Some(annot_dict) = deref(doc, annot).and_then(|(_, o)| dict_of(o)) else {
+        continue;
+      };
+      let Some(ap) = get(doc, annot_dict, b"AP").and_then(dict_of) else {
+        continue;
+      };
+      let mut stack: Vec<&Object> = ap.iter().map(|(_, v)| v).collect();
+      while let Some(obj) = stack.pop() {
+        match deref(doc, obj) {
+          Some((Some(id), Object::Stream(_))) => stream_ids.push(id),
+          Some((_, Object::Dictionary(d))) => stack.extend(d.iter().map(|(_, v)| v)),
+          _ => {}
+        }
+      }
+    }
+  }
+  stream_ids.sort_unstable();
+  stream_ids.dedup();
+  let mut count = 0;
+  for sid in stream_ids {
+    let Some(ops) = parse_content(doc, sid) else {
+      continue;
+    };
+    for op in &ops {
+      match op.operator.as_str() {
+        "Do" => {
+          if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok())
+            && image_names.contains(name)
+          {
+            count += 1;
+          }
+        }
+        "BI" => count += 1,
+        _ => {}
       }
     }
   }
@@ -541,8 +597,9 @@ pub(crate) fn verify_output(
       return Err("フォームのフィールド名または値が一致しない".into());
     }
   }
-  if image_refs(&out_doc) < before.image_refs {
-    return Err("画像への参照が減った".into());
+  // 注釈除去では注釈外観の画像描画が正当に減る
+  if !vopts.strip_annotations && image_refs(&out_doc) < before.image_refs {
+    return Err("画像の描画回数が減った".into());
   }
   if outline_dests(&out_doc) < before.outline_dests {
     return Err("アウトラインの宛先が減った".into());
@@ -616,6 +673,27 @@ mod tests {
     let mut bytes = Vec::new();
     doc.save_to(&mut bytes).unwrap();
     (doc, bytes)
+  }
+
+  #[test]
+  fn image_refs_counts_draw_calls_not_resource_entries() {
+    // 資源エントリが1件でも Do が2回なら描画回数は2。未使用エントリは数えない
+    let mut doc = Document::with_version("1.7");
+    let img = |doc: &mut Document| doc.add_object(Stream::new(
+      dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+        "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" }, vec![0]));
+    let im1 = img(&mut doc); let im2 = img(&mut doc);
+    let content = doc.add_object(Stream::new(Dictionary::new(),
+      b"q /Im1 Do Q q /Im1 Do Q".to_vec()));
+    let page = doc.add_object(dictionary! { "Type" => "Page",
+      "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+      "Contents" => content,
+      "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => im1, "Im2" => im2 } } });
+    let pages = doc.add_object(dictionary! { "Type" => "Pages",
+      "Kids" => vec![Object::Reference(page)], "Count" => 1 });
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", Object::Reference(cat));
+    assert_eq!(image_refs(&doc), 2);
   }
 
   #[test]

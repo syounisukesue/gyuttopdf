@@ -100,6 +100,10 @@ gyuttopdf --help
 - `--via-gs`: インストール済み Ghostscript で再蒸留する（構造や注釈は失われる）
 - `--analyze`: 圧縮せずにストリーム内訳・実効 DPI・制約・推奨手段を表示する
 - `--json`: `--analyze` の結果を JSON で表示する（`--analyze` と併用）
+  キーには `schema_version`、`tool_version`、`encrypted`、Ghostscript の有無、
+  `resource_pruning` の対象と見送り理由、出力の自己検証に使う
+  `verification_baseline`、`constraint_codes` が含まれます。キーとコードは
+  表示言語で変わりません。
 - `--best` / `--best=all`: 解析で候補を絞って（`--best=all` は `standard`、`strong`、`--via-gs`、`--chain gs,strong`、`--chain strong,gs` の 5 候補すべて）並列試行し、最小の結果を採用する（`--gray` 等の色変換も引き継ぐ）
 - `--chain C`: `gs,strong` や `strong,gs` のように多段組み合わせ圧縮を実行する（段は `standard|strong|redistill|gs` から 2～4 段）
 - `--gs-path PATH`: Ghostscript の実行ファイル（既定は環境変数 `GYUTTOPDF_GS`、次に PATH 上の `gs`、Windows では `gswin64c`、`gswin32c` の順）

@@ -40,6 +40,19 @@ decision pending.
   Parallelism is limited by input size: at most 3 trials at once, 2 above
   8 MiB of input, and 1 above 32 MiB.
 
+- Unused-resource pruning coverage (not yet observed): reference
+  collection covers annotation appearances, pattern content streams,
+  default appearance strings, transparency groups, soft-mask forms, and
+  Type3 character procedures, and a page is skipped when a reference
+  cannot be resolved. A reference shape outside this collection could
+  still make pruning remove a resource that is in use. No such input has
+  been found. Reports with a reproducing file are welcome.
+- Self-verification image counting (not yet observed): images are
+  counted by draw operations, not by resource entries, so pruning unused
+  images and merging shared resources do not lower the count. A sharing
+  shape that still miscounts would discard a valid output and write the
+  input instead. No such input has been found.
+
 ## Decided against
 
 - JPEG 2000 and JBIG2 decoding and re-encoding. Existing high-efficiency

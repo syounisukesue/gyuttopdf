@@ -102,6 +102,10 @@ Choose a preset according to the intended use. Individual options take precedenc
 - `--via-gs`: redistill with an installed Ghostscript (structure and annotations are lost)
 - `--analyze`: report the stream breakdown, effective image DPI, constraints, and a recommendation without compressing
 - `--json`: print the `--analyze` result as JSON (only with `--analyze`)
+  Keys include `schema_version`, `tool_version`, `encrypted`,
+  `ghostscript` availability, `resource_pruning` eligibility and skip
+  reasons, the `verification_baseline` used by output self-checks, and
+  `constraint_codes`. Keys and codes are stable across message languages.
 - `--best` / `--best=all`: narrow the candidates by analysis (or try all five candidates, `standard`, `strong`, `--via-gs`, `--chain gs,strong`, and `--chain strong,gs`, with `--best=all`), run them in parallel, and keep the smallest result (color conversion options carry over)
 - `--chain C`: run stages in sequence, such as `gs,strong` or `strong,gs` (two to four stages chosen from `standard|strong|redistill|gs`)
 - `--gs-path PATH`: Ghostscript executable (default: the `GYUTTOPDF_GS` environment variable, then `gs` on PATH, then `gswin64c` and `gswin32c` on Windows)

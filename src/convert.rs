@@ -199,6 +199,35 @@ pub(crate) fn temp_output_path(output: &std::path::Path) -> std::path::PathBuf {
   output.with_file_name(format!("{name}.{}.tmp", std::process::id()))
 }
 
+/// Ghostscript が見つかるかどうかを、起動せずに確認する。
+/// --analyze の判断材料用で、見つかったパスと出所コードを返す。
+pub(crate) fn ghostscript_status() -> (bool, Option<String>, &'static str) {
+  if let Some(p) = std::env::var_os("GYUTTOPDF_GS") {
+    let path = std::path::PathBuf::from(&p);
+    return (
+      path.is_file(),
+      Some(path.display().to_string()),
+      "environment",
+    );
+  }
+  let names: &[&str] = if cfg!(windows) {
+    &["gs.exe", "gswin64c.exe", "gswin32c.exe", "gs", "gswin64c", "gswin32c"]
+  } else {
+    &["gs"]
+  };
+  if let Some(paths) = std::env::var_os("PATH") {
+    for dir in std::env::split_paths(&paths) {
+      for name in names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+          return (true, Some(candidate.display().to_string()), "path");
+        }
+      }
+    }
+  }
+  (false, None, "not_found")
+}
+
 /// 一時ファイルへ書き込んで sync_all 後に原子的リネームする。失敗時は一時ファイルを消す。
 pub(crate) fn write_atomic(output: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
   let tmp = temp_output_path(output);

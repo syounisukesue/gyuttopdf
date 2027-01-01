@@ -193,7 +193,7 @@ pub(crate) fn run() -> Result<(), String> {
     std::fs::read(&opts.input).map_err(|e| format!("{} を読めない: {e}", opts.input.display()))?;
   if opts.analyze {
     let (doc, enc_warn) = load_pdf_checking_encryption(&input_bytes, opts.password.as_deref())?;
-    if let Some(w) = enc_warn
+    if let Some(ref w) = enc_warn
       && !opts.json
     {
       println!("警告: {w}");
@@ -205,6 +205,7 @@ pub(crate) fn run() -> Result<(), String> {
       input_bytes.len(),
       &version,
       &claims,
+      enc_warn.is_some(),
       opts.json,
     );
     return Ok(());

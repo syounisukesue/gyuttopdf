@@ -6,13 +6,16 @@ them starts.
 
 ## Planned
 
-- `--target-size`: search quality and resolution so the output fits a given
-  size limit, reusing the trial machinery behind `--best`. The search
-  covers quality and resolution only, with a quality and resolution floor
-  so the output stays readable. Behavior when the target is unreachable
-  and when the input already fits must be decided before implementation.
-- Multiple input files: process several files, or a directory, in one run
-  without changing the single-file behavior.
+- `--target-size` (low priority): search quality and resolution so the
+  output fits a given size limit, reusing the trial machinery behind
+  `--best`. The search covers quality and resolution only. Structure,
+  annotations, and other content decisions stay with the user through the
+  existing options, and the search does not drop them to reach the target.
+  A quality and resolution floor keeps the output readable. The starting
+  point comes from the `--analyze` prediction so that few trials are
+  needed, because the result depends on image content and cannot be
+  predicted exactly. Behavior when the target is unreachable and when the
+  input already fits must be decided before implementation.
 - English source comments: translate the comments in `src/` to English in
   the single shared source tree. The README stays in English and Japanese
   versions, and CONTRIBUTING stays in English.
@@ -55,6 +58,11 @@ decision pending.
 
 ## Decided against
 
+- Multiple input files in one run. A shell loop already covers this.
+  Built-in batch processing would fix the output naming, name collisions,
+  recursion, and partial-failure behavior in this tool, which reduces the
+  caller's freedom to choose them. The tool reads one file and writes one
+  file.
 - JPEG 2000 and JBIG2 decoding and re-encoding. Existing high-efficiency
   compression would often be made worse, and the formats stay out of scope.
 - Dense CID remapping for subset fonts. Sparse maps compress well in our judgment, and

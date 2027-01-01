@@ -6,7 +6,7 @@ license = "MIT"
 description = "PDF compression CLI: font subsetting, image re-encoding, content stream shortening, metadata removal"
 
 [dependencies]
-flate2 = "1.2.0"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 jpeg-encoder = "0.7.1"
 brotli = "9.1.6"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }

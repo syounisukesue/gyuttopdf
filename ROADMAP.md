@@ -46,6 +46,19 @@ decision pending.
 
 ## Decided against
 
+- Replacing the DEFLATE implementation with libdeflate, and making the
+  `flate2` backend selectable. libdeflate is MIT and maintained, and the
+  Rust binding `libdeflater` is Apache-2.0, but it is not a `flate2`
+  backend, so adopting it means a second compression path plus a C build.
+  The backend is fixed to `zlib-rs` instead: it is a Rust implementation,
+  so no C build is added. Measured on the 21 synthetic fixtures with the
+  `strong` preset in January 2027, total output was 32,091 bytes with
+  `zlib-rs` against 32,138 bytes with the previous default
+  `miniz_oxide`, a difference of 47 bytes (0.15%). The fixtures are
+  small, so the timing difference was within noise. A selectable backend
+  would add an option for a difference of this size, which is not worth
+  the surface. Most of a PDF's size is image data that is already
+  compressed, so the DEFLATE choice affects only the remaining streams.
 - Multiple input files in one run. A shell loop already covers this.
   Built-in batch processing would fix the output naming, name collisions,
   recursion, and partial-failure behavior in this tool, which reduces the
@@ -81,14 +94,6 @@ decision pending.
 These items are not decided against. Each needs a measurement or a review
 before it can move to Planned or Decided against.
 
-- Replacing the DEFLATE implementation with libdeflate. Reviewed in
-  January 2027: libdeflate itself is MIT and actively released (1.27 in
-  December 2026), and the Rust binding `libdeflater` is Apache-2.0 and
-  maintained, but it is not a `flate2` backend, so adopting it means a
-  second compression path plus a C build. The `flate2` backends
-  `zlib-rs` and `zlib-ng` cover the speed side without that cost. The
-  remaining question is measurement: whether stream recompression time
-  or size improves enough on real files to justify either change.
 - Cropping images to their visible region. Limiting this to images
   drawn exactly once removes the shared-image problem, but the safe
   subset is still narrow: axis-aligned placement without rotation or
